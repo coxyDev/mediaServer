@@ -104,6 +104,10 @@ if [[ ! -f /etc/roomcast/config.toml || $FORCE_CONFIG -eq 1 ]]; then
       "$SRC/config.example.toml" > /etc/roomcast/config.toml
   chown root:"$USER_NAME" /etc/roomcast/config.toml
   chmod 640 /etc/roomcast/config.toml
+  if [[ $IS_PI -eq 1 ]]; then
+    # mpv's "auto-safe" list excludes V4L2, so the Pi 4 H.264 decoder must be named explicitly
+    sed -i 's/^hwdec = .*/hwdec = "v4l2m2m-copy"           # Pi 4 H.264 decoder (bcm2835-codec)/' /etc/roomcast/config.toml
+  fi
 else
   info "Keeping existing /etc/roomcast/config.toml (use --force-config to replace)"
 fi
@@ -146,6 +150,54 @@ HandleLidSwitchDocked=ignore
 HandlePowerKey=poweroff
 IdleAction=ignore
 EOF
+
+# --------------------------------------------------------------------------- diagnostics + self-recovery
+info "Persistent journal, hardware watchdog and health logging"
+install -d /etc/systemd/journald.conf.d /etc/systemd/system.conf.d /var/log/journal
+cat > /etc/systemd/journald.conf.d/roomcast.conf <<'EOF'
+[Journal]
+Storage=persistent
+SystemMaxUse=100M
+EOF
+# Kernel/system hang -> hardware watchdog reboots the box (Pi bcm2835 watchdog max is ~15 s)
+cat > /etc/systemd/system.conf.d/roomcast-watchdog.conf <<'EOF'
+[Manager]
+RuntimeWatchdogSec=14
+RebootWatchdogSec=2min
+EOF
+cat > /usr/local/bin/roomcast-health <<'EOF'
+#!/bin/sh
+# One line every 5 minutes in the journal: network, link, temperature/throttling, load, memory.
+gw=$(ip route show default | awk '{print $3; exit}')
+if [ -n "$gw" ] && ping -c1 -W2 "$gw" >/dev/null 2>&1; then net=ok; else net=FAIL; fi
+links=""
+for i in /sys/class/net/e* /sys/class/net/w*; do
+  [ -e "$i/operstate" ] && links="$links${i##*/}=$(cat "$i/operstate") "
+done
+pi=""
+if command -v vcgencmd >/dev/null 2>&1; then pi="$(vcgencmd measure_temp) $(vcgencmd get_throttled) "; fi
+echo "net=$net gw=$gw ip=$(hostname -I | awk '{print $1}') ${links}${pi}load=$(cut -d' ' -f1 /proc/loadavg) mem_avail_kB=$(awk '/MemAvailable/{print $2}' /proc/meminfo)"
+EOF
+chmod 755 /usr/local/bin/roomcast-health
+cat > /etc/systemd/system/roomcast-health.service <<'EOF'
+[Unit]
+Description=Roomcast health log line
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/roomcast-health
+EOF
+cat > /etc/systemd/system/roomcast-health.timer <<'EOF'
+[Unit]
+Description=Roomcast health log every 5 minutes
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable -q --now roomcast-health.timer
+systemctl restart systemd-journald
 
 if [[ $IS_PI -eq 1 && $PI_FORCE_HDMI -eq 1 ]]; then
   CMDLINE=/boot/firmware/cmdline.txt

@@ -120,6 +120,8 @@ sudo reboot
 ```
 
 Pi 4 extras:
+- Hardware decode: the installer sets `hwdec = "v4l2m2m-copy"`, because mpv's `auto-safe` setting never picks the Pi's
+  V4L2 decoder. Check with `roomcastctl status` while a stream plays: `stream.hwdec` should read `v4l2m2m-copy`.
 - `--pi-force-hdmi` keeps HDMI enabled even if the projector was off at boot. **Test with and without it**
   (trial test 1): forcing the mode must still give "No Signal" when idle.
 - Audio: run `sudo -u roomcast mpv --audio-device=help`, then set e.g.

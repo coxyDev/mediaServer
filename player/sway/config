@@ -1,0 +1,25 @@
+# Roomcast kiosk session for sway.
+# Workspace 1 = Chromium (web channels, holding slide, idle preload)
+# Workspace 2 = mpv (stream channels)
+# Output power is managed by roomcastd - there is deliberately no swayidle.
+
+xwayland disable
+default_border none
+default_floating_border none
+focus_follows_mouse no
+seat * hide_cursor 100
+output * bg #000000 solid_color
+
+# mpv always goes to the video workspace; everything else (Chromium) to the web workspace,
+# even if it is restarted while a stream is on screen.
+assign [app_id="^mpv$"] workspace number 2
+assign [app_id="^(?!mpv$)"] workspace number 1
+for_window [app_id="^mpv$"] fullscreen enable
+
+workspace number 1
+
+# roomcastd runs as a systemd *user* service so it is restarted if it ever exits.
+exec systemctl --user import-environment WAYLAND_DISPLAY SWAYSOCK XDG_RUNTIME_DIR XDG_SESSION_TYPE
+exec systemctl --user restart roomcast.service
+
+# No key bindings on purpose. For local access use Ctrl+Alt+F2 (text console) or SSH.

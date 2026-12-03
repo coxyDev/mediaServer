@@ -1,0 +1,69 @@
+# /etc/mediamtx/mediamtx.yml - Roomcast media server
+# Only the settings Roomcast relies on are listed; everything else uses MediaMTX defaults.
+# Reference: https://github.com/bluenviron/mediamtx (mediamtx.yml in the release archive)
+
+logLevel: info
+
+# --- Authentication ----------------------------------------------------------
+# Players read without credentials. Encoders must publish with the publisher account.
+# Local processes (test pattern, YouTube restream) can publish from localhost.
+authMethod: internal
+authInternalUsers:
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: read
+      - action: playback
+  - user: publisher
+    pass: "@PUBLISH_PASSWORD@"
+    ips: []
+    permissions:
+      - action: publish
+  - user: any
+    pass:
+    ips: ["127.0.0.1", "::1"]
+    permissions:
+      - action: publish
+      - action: api
+      - action: metrics
+
+# --- Protocols ---------------------------------------------------------------
+# RTSP (TCP 8554)  - what the classroom players use (mpv, TCP transport)
+rtsp: yes
+rtspAddress: :8554
+# SRT (UDP 8890)   - preferred ingest from the hall hardware encoder
+srt: yes
+srtAddress: :8890
+# RTMP (TCP 1935)  - fallback ingest for encoders without SRT (and OBS)
+rtmp: yes
+rtmpAddress: :1935
+# HLS (TCP 8888)   - browser playback / monitoring, e.g. http://media:8888/hall/
+hls: yes
+hlsAddress: :8888
+hlsVariant: lowLatency
+# WebRTC (TCP 8889 + UDP 8189) - sub-second browser preview, handy for checking feeds
+webrtc: yes
+webrtcAddress: :8889
+
+# API on localhost only (status: curl http://127.0.0.1:9997/v3/paths/list)
+api: yes
+apiAddress: 127.0.0.1:9997
+
+# --- Paths -------------------------------------------------------------------
+paths:
+  # 1080p30 test pattern with an on-screen clock - use it to measure latency in the trial
+  test:
+    runOnInit: /opt/roomcast-server/testpattern.sh
+    runOnInitRestart: yes
+
+  # Main hall: published by the HDMI encoder fed from an IP250 RX output
+  #   SRT:  srt://media.stmc.local:8890?streamid=publish:hall:publisher:<password>
+  #   RTMP: rtmp://media.stmc.local:1935/hall?user=publisher&pass=<password>
+  hall:
+
+  # YouTube (or other) live restream, published locally by roomcast-restream@youtube
+  youtube:
+
+  # Allow ad-hoc paths (e.g. an OBS feed from another room) without editing this file
+  all_others:

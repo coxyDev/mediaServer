@@ -1,0 +1,12 @@
+[Unit]
+Description=Roomcast classroom player daemon
+# Started by the sway session (see sway/config), not at boot directly.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/roomcast/roomcastd.py --config /etc/roomcast/config.toml
+Restart=always
+RestartSec=2
+KillMode=control-group
+TimeoutStopSec=10

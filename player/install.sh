@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# Roomcast player installer.
+#
+# Supported: Debian 12/13 (x86 laptops, Wyse 5070, OptiPlex Micro) and
+#            Raspberry Pi OS Lite 64-bit (Bookworm or later) on a Pi 4.
+# Start from a minimal install (no desktop environment) with SSH enabled, then:
+#
+#   sudo ./install.sh --room B12 --token 'long-random-string' \
+#        --channels-url http://webserver.stmc.local/roomcast/channels.json
+#
+# Options:
+#   --room NAME           room label (required)
+#   --token TOKEN         API token Q-SYS will send (required)
+#   --channels-url URL    central channels.json (required)
+#   --preload ID          web channel to keep loaded while idle   (default: examclock)
+#   --audio DEVICE        mpv audio device, e.g. alsa/hdmi:CARD=vc4hdmi0,DEV=0 (default: auto)
+#   --hostname NAME       also set the system hostname (e.g. rc-b12)
+#   --pi-force-hdmi       Pi only: force HDMI on at boot even if the projector is off
+#   --force-config        overwrite an existing /etc/roomcast/config.toml
+#
+# Re-running is safe: code, sway config and units are updated; config is kept unless --force-config.
+set -euo pipefail
+
+ROOM="" TOKEN="" CHANNELS_URL="" PRELOAD="examclock" AUDIO="auto" NEW_HOSTNAME=""
+PI_FORCE_HDMI=0 FORCE_CONFIG=0
+USER_NAME="roomcast"
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+info() { echo -e "\033[1;33m==>\033[0m $*"; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --room) ROOM="$2"; shift 2 ;;
+    --token) TOKEN="$2"; shift 2 ;;
+    --channels-url) CHANNELS_URL="$2"; shift 2 ;;
+    --preload) PRELOAD="$2"; shift 2 ;;
+    --audio) AUDIO="$2"; shift 2 ;;
+    --hostname) NEW_HOSTNAME="$2"; shift 2 ;;
+    --pi-force-hdmi) PI_FORCE_HDMI=1; shift ;;
+    --force-config) FORCE_CONFIG=1; shift ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    *) die "unknown option $1" ;;
+  esac
+done
+
+[[ $EUID -eq 0 ]] || die "run as root (sudo)"
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+[[ -f "$SRC/roomcastd.py" ]] || die "run from the player/ directory of the roomcast bundle"
+if [[ ! -f /etc/roomcast/config.toml || $FORCE_CONFIG -eq 1 ]]; then
+  [[ -n "$ROOM" && -n "$TOKEN" && -n "$CHANNELS_URL" ]] || die "--room, --token and --channels-url are required for a new install"
+fi
+
+IS_PI=0
+if grep -qi "raspberry pi" /proc/device-tree/model 2>/dev/null; then IS_PI=1; fi
+ARCH="$(dpkg --print-architecture)"
+info "Platform: $(. /etc/os-release; echo "$PRETTY_NAME") / $ARCH / $([[ $IS_PI -eq 1 ]] && echo 'Raspberry Pi' || echo 'PC')"
+
+# --------------------------------------------------------------------------- packages
+info "Installing packages"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -q
+CHROME_PKG="chromium"
+if ! apt-cache policy chromium 2>/dev/null | grep -q 'Candidate: [0-9]'; then
+  CHROME_PKG="chromium-browser"
+fi
+PKGS=(sway mpv python3 curl ca-certificates fonts-dejavu-core "$CHROME_PKG")
+if [[ $IS_PI -eq 0 && ( "$ARCH" == "amd64" || "$ARCH" == "i386" ) ]]; then
+  # VA-API drivers for hardware decode (Intel Gen8+ uses iHD; vainfo is for checking)
+  PKGS+=(intel-media-va-driver mesa-va-drivers vainfo)
+fi
+apt-get install -y -q --no-install-recommends "${PKGS[@]}"
+
+python3 - <<'EOF' || die "Python 3.11+ is required (tomllib)"
+import sys; assert sys.version_info >= (3, 11)
+EOF
+
+# --------------------------------------------------------------------------- user
+if ! id "$USER_NAME" >/dev/null 2>&1; then
+  info "Creating user $USER_NAME"
+  useradd -m -s /bin/bash "$USER_NAME"
+  passwd -l "$USER_NAME" >/dev/null
+fi
+for g in video render audio input; do
+  if getent group "$g" >/dev/null; then usermod -aG "$g" "$USER_NAME"; fi
+done
+HOME_DIR="$(getent passwd "$USER_NAME" | cut -d: -f6)"
+
+# --------------------------------------------------------------------------- files
+info "Installing roomcastd"
+install -d -m 755 /opt/roomcast
+install -m 755 "$SRC/roomcastd.py" /opt/roomcast/roomcastd.py
+install -m 755 "$SRC/roomcastctl" /usr/local/bin/roomcastctl
+install -d -m 750 -o "$USER_NAME" -g "$USER_NAME" /var/lib/roomcast
+
+install -d -m 755 /etc/roomcast
+if [[ ! -f /etc/roomcast/config.toml || $FORCE_CONFIG -eq 1 ]]; then
+  info "Writing /etc/roomcast/config.toml"
+  esc() { printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g' -e 's/"/\\\\"/g'; }
+  sed -e "s|@ROOM@|$(esc "$ROOM")|" \
+      -e "s|@TOKEN@|$(esc "$TOKEN")|" \
+      -e "s|@CHANNELS_URL@|$(esc "$CHANNELS_URL")|" \
+      -e "s|@PRELOAD@|$(esc "$PRELOAD")|" \
+      -e "s|@AUDIO@|$(esc "$AUDIO")|" \
+      "$SRC/config.example.toml" > /etc/roomcast/config.toml
+  chown root:"$USER_NAME" /etc/roomcast/config.toml
+  chmod 640 /etc/roomcast/config.toml
+else
+  info "Keeping existing /etc/roomcast/config.toml (use --force-config to replace)"
+fi
+python3 -c 'import tomllib,sys; tomllib.load(open("/etc/roomcast/config.toml","rb"))' \
+  || die "/etc/roomcast/config.toml is not valid TOML"
+
+info "Installing sway session for $USER_NAME"
+install -d -m 755 -o "$USER_NAME" -g "$USER_NAME" \
+  "$HOME_DIR/.config" "$HOME_DIR/.config/sway" "$HOME_DIR/.config/systemd" "$HOME_DIR/.config/systemd/user"
+install -m 644 -o "$USER_NAME" -g "$USER_NAME" "$SRC/sway/config" "$HOME_DIR/.config/sway/config"
+install -m 644 -o "$USER_NAME" -g "$USER_NAME" "$SRC/systemd/roomcast.service" \
+  "$HOME_DIR/.config/systemd/user/roomcast.service"
+cat > "$HOME_DIR/.bash_profile" <<'EOF'
+# Roomcast: start the kiosk session on the first console. If sway exits, getty logs in again.
+if [ -z "${WAYLAND_DISPLAY:-}" ] && [ "$(tty)" = "/dev/tty1" ]; then
+  exec sway > "$HOME/sway.log" 2>&1
+fi
+EOF
+chown "$USER_NAME:$USER_NAME" "$HOME_DIR/.bash_profile"
+
+info "Enabling console autologin on tty1"
+install -d /etc/systemd/system/getty@tty1.service.d
+cat > /etc/systemd/system/getty@tty1.service.d/roomcast-autologin.conf <<EOF
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin $USER_NAME --noclear %I \$TERM
+EOF
+# Pi OS ships its own autologin drop-in for the default user - remove it so ours wins
+rm -f /etc/systemd/system/getty@tty1.service.d/autologin.conf
+
+# --------------------------------------------------------------------------- power behaviour
+info "Disabling sleep/suspend (appliance behaviour)"
+systemctl mask -q sleep.target suspend.target hibernate.target hybrid-sleep.target
+install -d /etc/systemd/logind.conf.d
+cat > /etc/systemd/logind.conf.d/roomcast.conf <<'EOF'
+[Login]
+HandleLidSwitch=ignore
+HandleLidSwitchExternalPower=ignore
+HandleLidSwitchDocked=ignore
+HandlePowerKey=poweroff
+IdleAction=ignore
+EOF
+
+if [[ $IS_PI -eq 1 && $PI_FORCE_HDMI -eq 1 ]]; then
+  CMDLINE=/boot/firmware/cmdline.txt
+  [[ -f $CMDLINE ]] || CMDLINE=/boot/cmdline.txt
+  if ! grep -q "video=HDMI-A-1" "$CMDLINE"; then
+    info "Forcing HDMI-A-1 on at boot ($CMDLINE)"
+    cp "$CMDLINE" "$CMDLINE.roomcast.bak"
+    sed -i '1 s|$| video=HDMI-A-1:1920x1080@60D|' "$CMDLINE"
+  fi
+fi
+
+if [[ -n "$NEW_HOSTNAME" ]]; then
+  info "Setting hostname to $NEW_HOSTNAME"
+  hostnamectl set-hostname "$NEW_HOSTNAME"
+  if grep -q '^127.0.1.1' /etc/hosts; then
+    sed -i "s/^127.0.1.1.*/127.0.1.1\t$NEW_HOSTNAME/" /etc/hosts
+  else
+    printf '127.0.1.1\t%s\n' "$NEW_HOSTNAME" >> /etc/hosts
+  fi
+fi
+
+systemctl daemon-reload
+systemctl set-default multi-user.target >/dev/null
+
+echo
+info "Done. Reboot to start the kiosk:  sudo reboot"
+echo "    After boot the display output stays OFF until content is requested."
+echo "    Test from any machine:  curl http://$(hostname -I | awk '{print $1}'):8080/status"
+echo "    Control page:           http://$(hostname -I | awk '{print $1}'):8080/"
+echo "    Logs:                   sudo journalctl _UID=$(id -u $USER_NAME) -f"
+if [[ $IS_PI -eq 1 ]]; then
+  echo
+  echo "    Pi: once the trial config is final, make the SD card read-only:"
+  echo "        sudo raspi-config nonint do_overlayfs 0 && sudo reboot"
+  echo "    Pi audio: list devices with  sudo -u $USER_NAME mpv --audio-device=help"
+fi

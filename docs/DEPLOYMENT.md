@@ -1,0 +1,214 @@
+# Roomcast deployment
+
+Order: **1. network → 2. media server → 3. channel list → 4. players → 5. Q-SYS → 6. hall encoder.**
+For the trial you can skip the hall encoder and use the built-in test pattern.
+
+---
+
+## 1. Network
+
+| From | To | Port | Purpose |
+|---|---|---|---|
+| Q-SYS Core | each player | TCP 8080 | Roomcast API |
+| players | media server | TCP 8554 | RTSP streams |
+| players | webserver | TCP 80/443 | exam clock pages, `channels.json` |
+| Q-SYS Core | webserver | TCP 80/443 | `channels.json` (plugin channel list) |
+| hall encoder | media server | UDP 8890 (SRT) or TCP 1935 (RTMP) | hall feed ingest |
+| admin PCs | media server | TCP 8888 / 8889 (+UDP 8189) | HLS / WebRTC preview in a browser |
+| admin PCs | players | TCP 22 | SSH |
+
+- Give players **DHCP reservations and DNS names** (e.g. `rc-b12.stmc.local`). The Q-SYS plugin accepts either.
+- All streaming is **unicast**, so it crosses VLANs normally and needs no multicast/IGMP/PIM changes on the
+  BCE-managed network. Budget **4–6 Mbps per room** watching a stream (55 rooms ≈ 300 Mbps out of the media server).
+  Check the uplinks of the classroom block switches before a whole-school broadcast.
+- Players must be **wired**. On the Latitude 5340 use a USB-C gigabit adapter.
+- Optional hardening: restrict port 8080 on each player to the Q-SYS Core (and your PC) with nftables:
+  ```
+  sudo apt install nftables
+  sudo tee /etc/nftables.conf >/dev/null <<'EOF'
+  table inet filter {
+    chain input {
+      type filter hook input priority 0; policy accept;
+      tcp dport 8080 ip saddr != { 10.0.0.10, 10.0.0.20 } drop   # Core, admin PC - edit
+    }
+  }
+  EOF
+  sudo systemctl enable --now nftables
+  ```
+
+---
+
+## 2. Media server (MediaMTX)
+
+A small Debian/Ubuntu VM (2 vCPU, 2 GB RAM, a static IP or DNS name such as `media.stmc.local`).
+
+```bash
+scp -r roomcast/server you@media:
+ssh you@media
+sudo ~/server/install-server.sh --publish-password 'choose-an-encoder-password'
+```
+
+This installs MediaMTX as a service, a **1080p30 test pattern with an on-screen clock** at
+`rtsp://media:8554/test` (for latency checks), and a restream service.
+
+Check it: open `http://media:8889/test/` in a browser (WebRTC preview), or
+`mpv rtsp://media:8554/test` from any PC.
+
+**YouTube live:** the server pulls it once and every room watches the local copy, instead of 55 rooms each
+pulling it from the internet.
+```bash
+sudoedit /etc/roomcast-restream/youtube.env          # set SOURCE_URL
+sudo systemctl enable --now roomcast-restream@youtube
+journalctl -u roomcast-restream@youtube -f
+```
+For more sources, copy the file (`/etc/roomcast-restream/assembly.env` → `roomcast-restream@assembly` → `rtsp://media:8554/assembly`).
+streamlink is installed in its own venv. Update it each term, because YouTube changes break old versions:
+`sudo /opt/roomcast-server/venv/bin/pip install -U streamlink`.
+Only restream content the school has the right to redistribute internally.
+
+---
+
+## 3. Channel list
+
+Copy `server/channels.example.json` to the internal webserver, e.g. `http://webserver.stmc.local/roomcast/channels.json`.
+
+```json
+{ "channels": {
+    "examclock": { "name": "Exam Clock", "type": "web",    "url": "http://webserver.stmc.local/examclock/" },
+    "hall":      { "name": "Main Hall",  "type": "stream", "url": "rtsp://media.stmc.local:8554/hall" }
+} }
+```
+
+- `type`: `web` (Chromium) or `stream` (mpv, anything mpv/ffmpeg can open)
+- optional `low_latency: true` (mpv low-latency profile: about 0.5 s instead of 1–2 s, but less tolerant of network jitter)
+- optional `mpv_args: ["--…"]` for per-channel mpv options
+
+Players re-fetch this every 5 minutes and keep a cached copy, so they still work if the webserver is down
+at boot. Q-SYS reads the same file to fill the channel drop-downs. To add a channel, edit this one file.
+
+---
+
+## 4. Players
+
+### 4a. Base OS
+
+| Device | OS image |
+|---|---|
+| Raspberry Pi 4 | **Raspberry Pi OS Lite (64-bit)**. Use Imager to preset hostname, SSH key and user |
+| Latitude 5340 / Wyse 5070 / OptiPlex | **Debian 13 netinst**: deselect every desktop and select *SSH server* + *standard system utilities* only |
+
+Latitude BIOS (F2) before installing:
+- **Battery Settings → Custom** charge, start 50 / stop 60 % (or "Primarily AC use"), so a laptop that's always plugged in doesn't swell
+- **Power Management → AC Behavior → Wake on AC** (power on when power returns)
+- **Lid Switch:** disable "Power On Lid Open"; check it boots with the lid shut
+- **Camera** and **Microphone** disabled under Integrated Devices
+- **Secure Boot** can stay on (Debian's signed shim works)
+
+Wyse 5070: clear or record any BIOS password left by the previous owner, and set **AC Recovery → Power On**.
+
+### 4b. Install
+
+```bash
+scp -r roomcast/player you@rc-b12:
+ssh you@rc-b12
+sudo ~/player/install.sh \
+  --room "B12" \
+  --token 'same-long-random-token-as-in-qsys' \
+  --channels-url http://webserver.stmc.local/roomcast/channels.json \
+  --hostname rc-b12
+sudo reboot
+```
+
+Pi 4 extras:
+- `--pi-force-hdmi` keeps HDMI enabled even if the projector was off at boot. **Test with and without it**
+  (trial test 1): forcing the mode must still give "No Signal" when idle.
+- Audio: run `sudo -u roomcast mpv --audio-device=help`, then set e.g.
+  `audio_device = "alsa/hdmi:CARD=vc4hdmi0,DEV=0"` in `/etc/roomcast/config.toml`.
+- When the configuration is final, make the SD card read-only: `sudo raspi-config nonint do_overlayfs 0 && sudo reboot`
+  (run it again with `1` to make changes). Use high-endurance cards regardless.
+
+What the installer does: installs sway, Chromium, mpv (plus VA-API drivers on Intel); creates a locked `roomcast` user
+that autologins on tty1 and starts sway; sway starts `roomcastd` as a systemd user service (restarted if it
+exits); disables suspend and lid actions. The display output is **off** after boot.
+
+### 4c. Check it
+
+```bash
+roomcastctl status                    # on the player (token read from config)
+roomcastctl play test                 # test pattern should appear within a few seconds
+roomcastctl status                    # "stream": {"hwdec": "vaapi" / "v4l2m2m" ...} - must not be "none (software)"
+roomcastctl play examclock
+roomcastctl stop                      # projector should report No Signal
+```
+Or open `http://rc-b12:8080/` for the bench control page.
+
+Logs: `sudo journalctl _UID=$(id -u roomcast) -f`. Sway's own log: `/home/roomcast/sway.log`.
+Restart the daemon: `sudo systemctl --user -M roomcast@ restart roomcast`.
+
+### 4d. Cloning to 55 rooms
+
+Build one reference player, run the trial, then image it (Clonezilla, or FOG for PXE imaging). After imaging each unit:
+```bash
+sudo hostnamectl set-hostname rc-c14
+sudo sed -i 's/^name = .*/name = "C14"/' /etc/roomcast/config.toml
+sudo rm -f /etc/machine-id && sudo systemd-machine-id-setup     # unique DHCP identity
+sudo reboot
+```
+Or re-run `install.sh --room C14 --force-config …`, which is idempotent.
+
+---
+
+## 5. Q-SYS
+
+1. Copy `qsys/roomcast.qplug` to `Documents\QSC\Q-Sys Designer\Plugins\` and restart Designer.
+   It appears under **Plugins → STMC → Roomcast Controller**.
+2. Properties: **Room Count** (one plugin can drive all 55, or use one per building), **Poll Interval**, **Player Port** (8080).
+3. In the plugin: set **Channels URL** (same `channels.json`) and **Token**. For each room, set **Name** and **Host** (`rc-b12.stmc.local` or IP).
+4. **Wiring, per room:**
+   - **Select Projector Input** (trigger output pin) → that room's Epson plugin **HDMI input** button
+     (the input the auto-switcher feeds). It fires on every successful Play, so the projector always ends up
+     on the player, even if it was on Miracast.
+   - Epson plugin **power status** (boolean) → **Projector Power** (input pin). When the projector turns off,
+     that room's content stops, so the next class starts with auto-switching working.
+5. **Touch panel / UCI:** expose each room's **Channel**, **Play** and **Stop** as Named Controls (or UCI buttons).
+   **Channel** accepts the display name ("Exam Clock") *or* the channel id ("examclock"), so an ESP32 panel
+   button can set `Channel = examclock` and pulse `Play`.
+6. **Broadcast:** choose **Broadcast Channel**, then press **Send to all** to play it in every configured room.
+   **Stop all** returns every room to idle. Wire these to a scheduler (e.g. your bell scheduler logic)
+   for exam blocks.
+
+Status: green **Online** = the player answered its last poll, orange **Active** = content requested. Plugin
+**Status** shows a fault if the channel list can't be fetched, and "compromised" if any player is offline.
+
+---
+
+## 6. Hall feed encoder
+
+Put one Blustream **IP250UHD-RX** in the rack as the "broadcast feed" and route the hall source to it via the
+ACM210 (which Q-SYS already controls). Its HDMI output goes into a standalone HDMI→H.264 encoder with SRT or RTMP output.
+
+Encoder settings:
+| Setting | Value |
+|---|---|
+| Video | H.264 High, 1920×1080, 25 or 30 fps (drop 50/60 → 25/30) |
+| Bitrate | CBR 4–6 Mbps |
+| GOP / keyframe interval | **1 second** (= frame rate). Rooms join and recover quickly |
+| B-frames | 0 (lower latency) |
+| Audio | AAC-LC, 48 kHz stereo, 128 kbps |
+| Output | SRT caller → `srt://media.stmc.local:8890?streamid=publish:hall:publisher:<password>&latency=200000` |
+| or | RTMP → `rtmp://media.stmc.local:1935/hall?user=publisher&pass=<password>` |
+
+**HDCP:** copy-protected sources (Apple TV, streaming apps) will be black at the encoder. That's expected.
+
+---
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| Projector still shows a signal when idle | `roomcastctl status` → `output_actual` should be `off`. If it's off and the projector still sees a signal, the DP adapter or a forced mode is holding the link up |
+| Content requested, screen stays dark | `output_actual: absent` = no display detected (cable, switcher). Check the projector input |
+| Stuck on "Connecting…" | `mpv rtsp://media:8554/<path>` from a PC; on the server: `curl -s 127.0.0.1:9997/v3/paths/list` |
+| Choppy video | `status.stream.hwdec`: if it says "none (software)", the VA-API/V4L2 driver is missing |
+| Q-SYS shows "Rejected: check API token" | Plugin token ≠ `/etc/roomcast/config.toml` token |
+| Q-SYS channel list empty | Channels URL not reachable from the Core (VLAN/firewall), or JSON error: `curl` it |

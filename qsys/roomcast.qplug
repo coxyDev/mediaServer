@@ -1,0 +1,362 @@
+-- Roomcast Controller - Q-SYS plugin
+-- Controls Roomcast classroom players (roomcastd) over HTTP.
+--
+-- Per room: Channel select, Play, Stop, Online/Active LEDs, State text,
+--           "Select Projector Input" trigger OUTPUT pin  -> wire to the Epson plugin's HDMI input button
+--           "Projector Power" INPUT pin                  -> wire from the Epson plugin's power status;
+--                                                           projector off = room content stopped
+-- Global:   Channels URL, API token, Broadcast channel to all rooms, Stop all.
+--
+-- Install: copy to Documents\QSC\Q-Sys Designer\Plugins, restart Designer, drag from Plugins > STMC.
+
+PluginInfo = {
+  Name = "STMC~Roomcast Controller",
+  Version = "0.1.0",
+  BuildVersion = "0.1.0.0",
+  Id = "6a3f1c2e-4b7d-4e8a-9c51-2f0d8e7b9a14",
+  Author = "STMC AV",
+  Description = "Controls Roomcast classroom content players (exam clock, hall feed, live streams)",
+}
+
+function GetColor(props)
+  return { 254, 156, 34 }
+end
+
+function GetPrettyName(props)
+  return "Roomcast Controller v" .. PluginInfo.Version
+end
+
+function GetProperties()
+  return {
+    { Name = "Room Count", Type = "integer", Min = 1, Max = 64, Value = 2 },
+    { Name = "Poll Interval (s)", Type = "integer", Min = 2, Max = 60, Value = 5 },
+    { Name = "Player Port", Type = "integer", Min = 1, Max = 65535, Value = 8080 },
+    { Name = "Debug", Type = "boolean", Value = false },
+  }
+end
+
+function GetControls(props)
+  local n = props["Room Count"].Value
+  return {
+    -- global
+    { Name = "ChannelsURL", ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Input" },
+    { Name = "Token", ControlType = "Text", Count = 1 },
+    { Name = "RefreshChannels", ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = true, PinStyle = "Input" },
+    { Name = "Status", ControlType = "Indicator", IndicatorType = "Status", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "BroadcastChannel", ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "BroadcastAll", ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = true, PinStyle = "Input" },
+    { Name = "StopAll", ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = true, PinStyle = "Input" },
+    -- per room
+    { Name = "RoomName", ControlType = "Text", Count = n },
+    { Name = "Host", ControlType = "Text", Count = n },
+    { Name = "Channel", ControlType = "Text", Count = n, UserPin = true, PinStyle = "Both" },
+    { Name = "Play", ControlType = "Button", ButtonType = "Trigger", Count = n, UserPin = true, PinStyle = "Input" },
+    { Name = "Stop", ControlType = "Button", ButtonType = "Trigger", Count = n, UserPin = true, PinStyle = "Input" },
+    { Name = "Online", ControlType = "Indicator", IndicatorType = "Led", Count = n, UserPin = true, PinStyle = "Output" },
+    { Name = "Active", ControlType = "Indicator", IndicatorType = "Led", Count = n, UserPin = true, PinStyle = "Output" },
+    { Name = "State", ControlType = "Indicator", IndicatorType = "Text", Count = n, UserPin = true, PinStyle = "Output" },
+    { Name = "SelectProjectorInput", ControlType = "Button", ButtonType = "Trigger", Count = n, UserPin = true, PinStyle = "Output" },
+    { Name = "ProjectorPower", ControlType = "Button", ButtonType = "Toggle", Count = n, UserPin = true, PinStyle = "Input" },
+  }
+end
+
+function GetControlLayout(props)
+  local n = props["Room Count"].Value
+  local layout, graphics = {}, {}
+  local function key(name, i)
+    if n == 1 then return name end
+    return name .. " " .. i
+  end
+  local function label(text, x, y, w, h, align)
+    table.insert(graphics, { Type = "Text", Text = text, Position = { x, y }, Size = { w, h },
+      FontSize = 11, HTextAlign = align or "Left" })
+  end
+
+  -- header
+  table.insert(graphics, { Type = "GroupBox", Text = "Roomcast", Fill = { 30, 30, 30 }, StrokeWidth = 1,
+    CornerRadius = 6, Position = { 0, 0 }, Size = { 760, 120 + n * 24 } })
+  label("Channels URL", 10, 24, 90, 18)
+  layout["ChannelsURL"] = { PrettyName = "Global~Channels URL", Style = "Text", Position = { 100, 24 }, Size = { 330, 18 } }
+  label("Token", 440, 24, 45, 18)
+  layout["Token"] = { PrettyName = "Global~API Token", Style = "Text", Position = { 485, 24 }, Size = { 150, 18 } }
+  layout["RefreshChannels"] = { PrettyName = "Global~Refresh Channels", Style = "Button", Legend = "Refresh",
+    Position = { 645, 24 }, Size = { 60, 18 } }
+  layout["Status"] = { PrettyName = "Global~Status", Style = "Text", Position = { 10, 48 }, Size = { 420, 18 } }
+
+  label("Broadcast", 10, 72, 90, 18)
+  layout["BroadcastChannel"] = { PrettyName = "Global~Broadcast Channel", Style = "ComboBox",
+    Position = { 100, 72 }, Size = { 200, 18 } }
+  layout["BroadcastAll"] = { PrettyName = "Global~Broadcast To All", Style = "Button", Legend = "Send to all",
+    Position = { 310, 72 }, Size = { 90, 18 } }
+  layout["StopAll"] = { PrettyName = "Global~Stop All", Style = "Button", Legend = "Stop all",
+    Position = { 410, 72 }, Size = { 70, 18 } }
+
+  -- room table
+  local y0 = 100
+  label("Room", 10, y0, 80, 16); label("Player host / IP", 95, y0, 120, 16); label("Channel", 220, y0, 140, 16)
+  label("On", 470, y0, 20, 16, "Center"); label("Act", 494, y0, 24, 16, "Center"); label("State", 525, y0, 200, 16)
+  for i = 1, n do
+    local y = y0 + i * 24
+    local p = "Room " .. i .. "~"
+    layout[key("RoomName", i)] = { PrettyName = p .. "Name", Style = "Text", Position = { 10, y }, Size = { 80, 18 } }
+    layout[key("Host", i)] = { PrettyName = p .. "Host", Style = "Text", Position = { 95, y }, Size = { 120, 18 } }
+    layout[key("Channel", i)] = { PrettyName = p .. "Channel", Style = "ComboBox", Position = { 220, y }, Size = { 140, 18 } }
+    layout[key("Play", i)] = { PrettyName = p .. "Play", Style = "Button", Legend = "Play", Position = { 365, y }, Size = { 48, 18 } }
+    layout[key("Stop", i)] = { PrettyName = p .. "Stop", Style = "Button", Legend = "Stop", Position = { 416, y }, Size = { 48, 18 } }
+    layout[key("Online", i)] = { PrettyName = p .. "Online", Style = "Led", Color = { 0, 200, 0 }, Position = { 472, y + 1 }, Size = { 16, 16 } }
+    layout[key("Active", i)] = { PrettyName = p .. "Active", Style = "Led", Color = { 254, 156, 34 }, Position = { 497, y + 1 }, Size = { 16, 16 } }
+    layout[key("State", i)] = { PrettyName = p .. "State", Style = "Text", Position = { 525, y }, Size = { 225, 18 } }
+    -- SelectProjectorInput / ProjectorPower are pin-only: deliberately not drawn
+  end
+  return layout, graphics
+end
+
+--------------------------------------------------------------------------------
+-- Runtime
+--------------------------------------------------------------------------------
+if Controls then
+  local json = require("rapidjson")
+  local N = Properties["Room Count"].Value
+  local POLL = Properties["Poll Interval (s)"].Value
+  local PORT = Properties["Player Port"].Value
+  local DEBUG = Properties["Debug"].Value
+
+  local channelIds = {}     -- display name -> channel id
+  local channelNames = {}   -- channel id -> display name
+  local online = {}         -- room index -> bool
+  local channelsOk = false
+
+  local function dbg(...)
+    if DEBUG then print("[roomcast]", ...) end
+  end
+
+  -- Controls with Count = 1 are not arrays
+  local function ctl(name, i)
+    local c = Controls[name]
+    if type(c) == "table" then return c[i] end
+    return c
+  end
+
+  local function isnull(v)
+    return v == nil or v == json.null
+  end
+
+  local function baseUrl(i)
+    local host = ctl("Host", i).String:gsub("%s+", "")
+    if host == "" then return nil end
+    if not host:find(":") then host = host .. ":" .. PORT end
+    return "http://" .. host
+  end
+
+  local function headers()
+    return { ["Content-Type"] = "application/json", ["X-Roomcast-Token"] = Controls.Token.String }
+  end
+
+  local function roomLabel(i)
+    local n = ctl("RoomName", i).String
+    if n == "" then return "Room " .. i end
+    return n
+  end
+
+  local function updateGlobalStatus()
+    local configured, up = 0, 0
+    for i = 1, N do
+      if baseUrl(i) then
+        configured = configured + 1
+        if online[i] then up = up + 1 end
+      end
+    end
+    if not channelsOk then
+      Controls.Status.Value = 2
+      Controls.Status.String = "Channel list unavailable"
+    elseif up < configured then
+      Controls.Status.Value = 1
+      Controls.Status.String = string.format("%d/%d players online", up, configured)
+    else
+      Controls.Status.Value = 0
+      Controls.Status.String = string.format("%d players online", up)
+    end
+  end
+
+  local function applyStatus(i, st)
+    if type(st) ~= "table" then
+      online[i] = false
+      ctl("Online", i).Boolean = false
+      ctl("Active", i).Boolean = false
+      ctl("State", i).String = "Offline"
+      return
+    end
+    online[i] = true
+    ctl("Online", i).Boolean = true
+    local state = isnull(st.state) and "unknown" or st.state
+    local name = isnull(st.channel_name) and "" or st.channel_name
+    ctl("Active", i).Boolean = (state ~= "idle")
+    local text
+    if state == "idle" then
+      text = "Idle (output off)"
+    elseif state == "playing" then
+      text = "Playing: " .. name
+    elseif state == "connecting" then
+      text = "Connecting: " .. name
+    elseif state == "reconnecting" then
+      text = string.format("Reconnecting: %s (%s)", name, tostring(st.retries or ""))
+    else
+      text = state
+    end
+    if st.output_actual == "absent" and state ~= "idle" then
+      text = text .. " - no display detected"
+    end
+    ctl("State", i).String = text
+  end
+
+  local function request(i, method, path, body, cb)
+    local url = baseUrl(i)
+    if not url then return end
+    local function handler(tbl, code, data, err, hdrs)
+      local decoded = nil
+      if code == 200 or code == 404 or code == 401 then
+        decoded = json.decode(data or "")
+      end
+      if code ~= 200 then
+        dbg(roomLabel(i), method, path, "->", code, err or "")
+      end
+      if cb then cb(code, decoded) end
+    end
+    if method == "GET" then
+      HttpClient.Download({ Url = url .. path, Headers = headers(), Timeout = 4, EventHandler = handler })
+    else
+      HttpClient.Upload({ Url = url .. path, Method = method, Data = body or "{}", Headers = headers(),
+        Timeout = 6, EventHandler = handler })
+    end
+  end
+
+  local function poll(i)
+    request(i, "GET", "/status", nil, function(code, st)
+      if code == 200 then applyStatus(i, st) else applyStatus(i, nil) end
+      updateGlobalStatus()
+    end)
+  end
+
+  local function play(i, cid)
+    if not cid or cid == "" then
+      ctl("State", i).String = "Select a channel first"
+      return
+    end
+    if not baseUrl(i) then return end
+    ctl("State", i).String = "Requesting " .. (channelNames[cid] or cid) .. "..."
+    request(i, "POST", "/play", json.encode({ channel = cid }), function(code, resp)
+      if code == 200 then
+        ctl("SelectProjectorInput", i):Trigger()   -- projector -> HDMI input via wiring
+        applyStatus(i, resp and resp.status)
+      elseif code == 401 then
+        ctl("State", i).String = "Rejected: check API token"
+      elseif code == 404 then
+        ctl("State", i).String = "Player does not know channel '" .. cid .. "'"
+      else
+        applyStatus(i, nil)
+      end
+      updateGlobalStatus()
+    end)
+  end
+
+  local function stop(i)
+    if not baseUrl(i) then return end
+    request(i, "POST", "/stop", "{}", function(code, resp)
+      if code == 200 then applyStatus(i, resp and resp.status)
+      elseif code == 401 then ctl("State", i).String = "Rejected: check API token"
+      else applyStatus(i, nil) end
+      updateGlobalStatus()
+    end)
+  end
+
+  local function setChoices(list)
+    for i = 1, N do ctl("Channel", i).Choices = list end
+    Controls.BroadcastChannel.Choices = list
+  end
+
+  local function loadChannels()
+    local url = Controls.ChannelsURL.String
+    if url == "" then
+      channelsOk = false
+      updateGlobalStatus()
+      return
+    end
+    HttpClient.Download({ Url = url, Timeout = 5, EventHandler = function(tbl, code, data, err)
+      local doc = (code == 200) and json.decode(data or "") or nil
+      local chans = (type(doc) == "table") and (doc.channels or doc) or nil
+      if type(chans) ~= "table" then
+        channelsOk = false
+        dbg("channel list failed", code, err or "")
+        updateGlobalStatus()
+        return
+      end
+      channelIds, channelNames = {}, {}
+      local list = {}
+      for id, ch in pairs(chans) do
+        if type(ch) == "table" and not isnull(ch.url) then
+          local name = isnull(ch.name) and id or ch.name
+          channelIds[name] = id
+          channelNames[id] = name
+          table.insert(list, name)
+        end
+      end
+      table.sort(list)
+      setChoices(list)
+      channelsOk = true
+      dbg("loaded", #list, "channels")
+      updateGlobalStatus()
+    end })
+  end
+
+  -- Channel controls hold the display name; resolve to an id (accept raw ids too,
+  -- so a touch panel / named control can just send "examclock").
+  local function resolve(str)
+    if str == nil or str == "" then return nil end
+    return channelIds[str] or (channelNames[str] and str) or str
+  end
+
+  -- wiring
+  for i = 1, N do
+    ctl("Play", i).EventHandler = function() play(i, resolve(ctl("Channel", i).String)) end
+    ctl("Stop", i).EventHandler = function() stop(i) end
+    ctl("ProjectorPower", i).EventHandler = function(c)
+      if not c.Boolean then
+        dbg(roomLabel(i), "projector off -> stop")
+        stop(i)
+      end
+    end
+    ctl("Host", i).EventHandler = function() poll(i) end
+  end
+  Controls.RefreshChannels.EventHandler = loadChannels
+  Controls.ChannelsURL.EventHandler = loadChannels
+  Controls.BroadcastAll.EventHandler = function()
+    local cid = resolve(Controls.BroadcastChannel.String)
+    for i = 1, N do
+      if baseUrl(i) then
+        ctl("Channel", i).String = channelNames[cid] or cid or ""
+        play(i, cid)
+      end
+    end
+  end
+  Controls.StopAll.EventHandler = function()
+    for i = 1, N do stop(i) end
+  end
+
+  -- polling: spread requests across the interval so 50+ rooms don't fire at once
+  local nextRoom = 1
+  local pollTimer = Timer.New()
+  pollTimer.EventHandler = function()
+    if N > 0 then
+      poll(nextRoom)
+      nextRoom = (nextRoom % N) + 1
+    end
+  end
+  pollTimer:Start(math.max(POLL / math.max(N, 1), 0.1))
+
+  local channelTimer = Timer.New()
+  channelTimer.EventHandler = loadChannels
+  channelTimer:Start(300)
+
+  loadChannels()
+  for i = 1, N do poll(i) end
+end

@@ -1,0 +1,56 @@
+# /etc/roomcast/config.toml - Roomcast player configuration
+# install.sh fills in the room-specific values. Restart after editing:
+#   sudo systemctl --user -M roomcast@ restart roomcast
+
+[room]
+name = "@ROOM@"                    # shown on the holding slide and in /status
+
+[api]
+bind = "0.0.0.0"
+port = 8080
+token = "@TOKEN@"                  # Q-SYS sends this as the X-Roomcast-Token header
+
+[channels]
+# Central channel list (JSON) - see server/channels.example.json
+url = "@CHANNELS_URL@"
+refresh_seconds = 300
+cache = "/var/lib/roomcast/channels.json"   # last good copy, used if the server is down at boot
+
+[display]
+output = "auto"                    # "auto" = first external output, or force e.g. "HDMI-A-1"
+disable_internal = true            # laptop trial: keep the built-in panel off
+preload_channel = "@PRELOAD@"      # web channel kept loaded while idle so it appears instantly
+reconcile_seconds = 5              # how often the output power state is re-checked (hotplug safety)
+
+[chromium]
+binary = "auto"                    # chromium / chromium-browser, auto-detected
+debug_port = 9222                  # localhost only
+profile_dir = "/var/lib/roomcast/chromium"
+fresh_profile = true               # wipe the profile on every launch (no restore bubbles, no junk)
+ozone_platform = "wayland"
+extra_args = []
+
+[mpv]
+binary = "mpv"
+hwdec = "auto-safe"                # VA-API on Intel, V4L2 on the Pi 4
+audio_device = "@AUDIO@"           # "auto", or e.g. "alsa/hdmi:CARD=vc4hdmi0,DEV=0" - list with: mpv --audio-device=help
+volume = 100
+extra_args = []
+
+[watchdog]
+connect_timeout = 20               # seconds to get first frames before retrying
+stall_seconds = 10                 # playback position frozen this long = stalled -> reconnect
+max_backoff = 30                   # retry delay grows 1,2,4,8... up to this
+
+[heartbeat]
+url = ""                           # optional: POST /status JSON here every N seconds
+seconds = 30
+
+[sway]
+swaymsg = "swaymsg"
+
+# Optional per-room channels, merged over the central list (same format as channels.json):
+# [local_channels.signage]
+# name = "Block C signage"
+# type = "web"
+# url  = "http://webserver.stmc.local/signage/blockc"

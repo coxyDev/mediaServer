@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# roomcastctl - command-line control for a Roomcast player.
+#
+#   roomcastctl status
+#   roomcastctl channels
+#   roomcastctl play examclock
+#   roomcastctl url rtsp://media.stmc.local:8554/test [stream|web]
+#   roomcastctl stop
+#   roomcastctl reload
+#
+# Options: -H host[:port] (default localhost:8080)  -t token (default: read from /etc/roomcast/config.toml)
+set -euo pipefail
+
+HOST="localhost:8080"
+TOKEN="${ROOMCAST_TOKEN:-}"
+while getopts "H:t:" opt; do
+  case $opt in
+    H) HOST="$OPTARG" ;;
+    t) TOKEN="$OPTARG" ;;
+    *) exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+[[ "$HOST" == *:* ]] || HOST="$HOST:8080"
+
+if [[ -z "$TOKEN" && -r /etc/roomcast/config.toml ]]; then
+  TOKEN=$(sed -n 's/^token *= *"\(.*\)".*/\1/p' /etc/roomcast/config.toml | head -1)
+fi
+
+post() {
+  local body="${2:-}"
+  [[ -n "$body" ]] || body='{}'
+  curl -fsS -X POST -H "Content-Type: application/json" -H "X-Roomcast-Token: $TOKEN" \
+       "http://$HOST$1" -d "$body"
+  echo
+}
+
+case "${1:-status}" in
+  status)   curl -fsS "http://$HOST/status"; echo ;;
+  channels) curl -fsS "http://$HOST/channels"; echo ;;
+  play)     [[ -n "${2:-}" ]] || { echo "usage: roomcastctl play <channel-id>"; exit 2; }
+            post /play "{\"channel\":\"$2\"}" ;;
+  url)      [[ -n "${2:-}" ]] || { echo "usage: roomcastctl url <url> [stream|web]"; exit 2; }
+            post /play "{\"url\":\"$2\",\"type\":\"${3:-stream}\",\"name\":\"Ad-hoc\"}" ;;
+  stop)     post /stop ;;
+  reload)   post /reload-channels ;;
+  on|off)   post /output "{\"on\":$([[ $1 == on ]] && echo true || echo false)}" ;;
+  *)        sed -n '2,13p' "$0"; exit 2 ;;
+esac

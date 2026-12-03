@@ -1,0 +1,15 @@
+[Unit]
+Description=Roomcast restream %i
+After=network-online.target mediamtx.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=mediamtx
+ExecStart=/opt/roomcast-server/restream.sh %i
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

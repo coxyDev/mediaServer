@@ -1,0 +1,30 @@
+{
+  "channels": {
+    "examclock": {
+      "name": "Exam Clock",
+      "type": "web",
+      "url": "http://webserver.stmc.local/examclock/"
+    },
+    "hall": {
+      "name": "Main Hall",
+      "type": "stream",
+      "url": "rtsp://media.stmc.local:8554/hall"
+    },
+    "youtube": {
+      "name": "Live Stream",
+      "type": "stream",
+      "url": "rtsp://media.stmc.local:8554/youtube"
+    },
+    "test": {
+      "name": "Test Pattern",
+      "type": "stream",
+      "url": "rtsp://media.stmc.local:8554/test"
+    },
+    "test-lowlatency": {
+      "name": "Test Pattern (low latency)",
+      "type": "stream",
+      "url": "rtsp://media.stmc.local:8554/test",
+      "low_latency": true
+    }
+  }
+}

@@ -4,8 +4,11 @@ local plug = arg[1] or "qsys/roomcast.qplug"
 -- minimal JSON (enough for the test) -----------------------------------------
 local json = { null = setmetatable({}, { __tostring = function() return "null" end }) }
 function json.encode(t)
+  local keys = {}
+  for k in pairs(t) do keys[#keys + 1] = k end
+  table.sort(keys)   -- deterministic for assertions
   local parts = {}
-  for k, v in pairs(t) do parts[#parts + 1] = string.format('"%s":"%s"', k, tostring(v)) end
+  for _, k in ipairs(keys) do parts[#parts + 1] = string.format('"%s":"%s"', k, tostring(t[k])) end
   return "{" .. table.concat(parts, ",") .. "}"
 end
 local decodeMap = {}
@@ -113,6 +116,54 @@ Controls.Channel[3].String = ""
 Controls.Host[3].String = "10.0.0.3"
 Controls.Play[3].EventHandler(Controls.Play[3])
 assert(Controls.State[3].String == "Select a channel first")
+
+-- ChannelList published for panels, sorted by display name
+assert(Controls.ChannelList.String ==
+  '[{"id":"examclock","name":"Exam Clock"},{"id":"hall","name":"Main Hall"}]', Controls.ChannelList.String)
+
+-- panel Source: channel by id -> play + HDMI trigger + CurrentSource
+local trig = Controls.SelectProjectorInput[1].triggered
+Controls.Source[1].String = "hall"
+Controls.Source[1].EventHandler(Controls.Source[1])
+assert(calls[#calls]:find('"channel":"hall"', 1, true), calls[#calls])
+assert(Controls.Source[1].String == "", "source re-armed")
+assert(Controls.SelectProjectorInput[1].triggered == trig + 1, "hdmi input for channel")
+assert(Controls.CurrentSource[1].String == "hall", "current=" .. Controls.CurrentSource[1].String)
+
+-- panel Source: wireless -> stop + wireless trigger
+Controls.Source[1].String = "wireless"
+Controls.Source[1].EventHandler(Controls.Source[1])
+assert(calls[#calls]:find("/stop", 1, true), calls[#calls])
+assert(Controls.SelectWirelessInput[1].triggered == 1, "wireless trigger")
+assert(Controls.CurrentSource[1].String == "wireless", "current wireless")
+
+-- idle poll must NOT wipe a local source (hdmi/wireless)
+Controls.Host[1].EventHandler(Controls.Host[1])
+assert(Controls.CurrentSource[1].String == "wireless", "wireless kept on idle poll")
+
+-- panel Source: hdmi (same choice twice still fires because Source re-arms)
+for _ = 1, 2 do
+  Controls.Source[1].String = "HDMI"
+  Controls.Source[1].EventHandler(Controls.Source[1])
+end
+assert(Controls.SelectProjectorInput[1].triggered == trig + 3, "hdmi trigger twice")
+assert(Controls.CurrentSource[1].String == "hdmi")
+
+-- a channel name from the panel works too
+Controls.Source[1].String = "Exam Clock"
+Controls.Source[1].EventHandler(Controls.Source[1])
+assert(calls[#calls]:find('"channel":"examclock"', 1, true), calls[#calls])
+
+-- channel stopped elsewhere -> idle poll clears CurrentSource
+Controls.CurrentSource[1].String = "examclock"
+Controls.Host[1].EventHandler(Controls.Host[1])
+assert(Controls.CurrentSource[1].String == "", "cleared after idle poll")
+
+-- projector power off clears CurrentSource
+Controls.CurrentSource[1].String = "hdmi"
+Controls.ProjectorPower[1].Boolean = false
+Controls.ProjectorPower[1].EventHandler(Controls.ProjectorPower[1])
+assert(Controls.CurrentSource[1].String == "", "cleared on projector off")
 
 -- timers created
 assert(#timers == 2 and timers[1].s > 0, "timers")

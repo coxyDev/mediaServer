@@ -74,20 +74,38 @@ info "Installing test pattern and restream tools"
 install -d -m 755 /opt/roomcast-server
 install -m 755 "$SRC/testpattern.sh" /opt/roomcast-server/testpattern.sh
 install -m 755 "$SRC/restream.sh" /opt/roomcast-server/restream.sh
-if [[ ! -x /opt/roomcast-server/venv/bin/streamlink ]]; then
+install -m 755 "$SRC/obs-control.py" /opt/roomcast-server/obs-control.py
+if [[ ! -x /opt/roomcast-server/venv/bin/python ]]; then
   python3 -m venv /opt/roomcast-server/venv
 fi
-/opt/roomcast-server/venv/bin/pip install -q --upgrade pip streamlink
+/opt/roomcast-server/venv/bin/pip install -q --upgrade pip streamlink obsws-python
 
 install -d -m 755 /etc/roomcast-restream
 if [[ ! -f /etc/roomcast-restream/youtube.env ]]; then
   cat > /etc/roomcast-restream/youtube.env <<'EOF'
-# Live source to restream as rtsp://<server>:8554/youtube
-# Then: sudo systemctl enable --now roomcast-restream@youtube
-SOURCE_URL="https://www.youtube.com/watch?v=REPLACE_ME"
+# YouTube live, pulled on demand by MediaMTX (path "youtube") while any room is watching.
+# Use the channel's /live URL - it always resolves to whatever is live right now.
+SOURCE_URL="https://www.youtube.com/@REPLACE_WITH_HANDLE/live"
 QUALITY="1080p,720p,best"
 EOF
 fi
+if [[ ! -f /etc/roomcast-restream/obs-hall.env ]]; then
+  cat > /etc/roomcast-restream/obs-hall.env <<'EOF'
+# Hall PC running OBS - Tools > WebSocket Server Settings (enable, port 4455, set a password)
+OBS_HOST=REPLACE_WITH_HALL_PC_IP
+OBS_PORT=4455
+OBS_PASSWORD=REPLACE_ME
+# stream = OBS Stream button sends to this server
+# record = OBS Recording output (Custom FFmpeg -> URL) sends here; Stream stays free for YouTube
+OBS_OUTPUT=stream
+EOF
+fi
+chown root:mediamtx /etc/roomcast-restream/*.env
+chmod 640 /etc/roomcast-restream/*.env
+# Restreams used to be always-on systemd services; MediaMTX now starts them on demand.
+for u in $(systemctl list-units --all --plain --no-legend 'roomcast-restream@*' | awk '{print $1}'); do
+  systemctl disable --now "$u" || true
+done
 
 install -m 644 "$SRC/systemd/mediamtx.service" /etc/systemd/system/mediamtx.service
 install -m 644 "$SRC/systemd/roomcast-restream@.service" /etc/systemd/system/roomcast-restream@.service
@@ -105,7 +123,8 @@ cat <<EOF
   Browser preview:          http://$IP:8888/test/  (HLS)   http://$IP:8889/test/  (WebRTC)
   Hall encoder, SRT:        srt://$IP:8890?streamid=publish:hall:publisher:<password>
   Hall encoder, RTMP:       rtmp://$IP:1935/hall?user=publisher&pass=<password>
-  YouTube restream:         edit /etc/roomcast-restream/youtube.env, then
-                            sudo systemctl enable --now roomcast-restream@youtube
+  YouTube (on demand):      edit /etc/roomcast-restream/youtube.env (channel /live URL)
+  Hall via OBS (on demand): edit /etc/roomcast-restream/obs-hall.env (OBS WebSocket details)
+  (.env changes apply the next time a room requests the feed; restart mediamtx only after editing mediamtx.yml)
   Firewall (if enabled):    TCP 8554 1935 8888 8889, UDP 8890 8189
 EOF

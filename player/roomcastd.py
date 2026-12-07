@@ -48,7 +48,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 log = logging.getLogger("roomcastd")
 
 WS_WEB = "1"
@@ -666,9 +666,16 @@ class Player:
         self._set_state("connecting")
         self._start_mpv(ch)
 
+    def _connect_timeout(self) -> float:
+        ch = self.channel or {}
+        return float(ch.get("connect_timeout", self.wd["connect_timeout"]))
+
     def _start_mpv(self, ch: dict) -> None:
+        extra = []
+        if "connect_timeout" in ch:   # on-demand feeds (hall/YouTube) take longer to appear
+            extra.append(f"--network-timeout={int(float(ch['connect_timeout']))}")
         self.mpv.start(ch["url"], low_latency=bool(ch.get("low_latency", False)),
-                       extra=list(ch.get("mpv_args", [])))
+                       extra=extra + list(ch.get("mpv_args", [])))
         self._stream_started = time.monotonic()
         self._last_pos = None
         self._last_progress = time.monotonic()
@@ -679,7 +686,8 @@ class Player:
         self.mpv.stop()
         self.sway.workspace(WS_WEB)
         name = self.channel["name"] if self.channel else "stream"
-        self.chromium.navigate(self.holding_url(f"{name} is unavailable — reconnecting…"))
+        msg = (self.channel or {}).get("offline_message") or f"{name} is unavailable — reconnecting…"
+        self.chromium.navigate(self.holding_url(msg))
         self._set_state("reconnecting")
         backoff = min(2 ** self.retries, int(self.wd["max_backoff"]))
         self.retries += 1
@@ -744,7 +752,7 @@ class Player:
                 "decoder_dropped_frames": self.mpv.get("decoder-frame-drop-count"),
             }
 
-        if self.state == "connecting" and now - self._stream_started > float(self.wd["connect_timeout"]):
+        if self.state == "connecting" and now - self._stream_started > self._connect_timeout():
             self._stream_failed("timed out connecting")
         elif self.state == "playing" and now - self._last_progress > float(self.wd["stall_seconds"]):
             self._stream_failed("stream stalled")

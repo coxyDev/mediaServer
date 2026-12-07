@@ -54,14 +54,16 @@ This installs MediaMTX as a service, a **1080p30 test pattern with an on-screen 
 Check it: open `http://media:8889/test/` in a browser (WebRTC preview), or
 `mpv rtsp://media:8554/test` from any PC.
 
-**YouTube live:** the server pulls it once and every room watches the local copy, instead of 55 rooms each
-pulling it from the internet.
+**YouTube live (on demand):** the server pulls the stream once, and only while at least one room is
+watching, so 55 rooms don't each pull it from the internet. Point it at your channel's **/live** URL, which
+always resolves to whatever is live right now:
 ```bash
-sudoedit /etc/roomcast-restream/youtube.env          # set SOURCE_URL
-sudo systemctl enable --now roomcast-restream@youtube
-journalctl -u roomcast-restream@youtube -f
+sudoedit /etc/roomcast-restream/youtube.env     # SOURCE_URL="https://www.youtube.com/@YourHandle/live"
 ```
-For more sources, copy the file (`/etc/roomcast-restream/assembly.env` → `roomcast-restream@assembly` → `rtsp://media:8554/assembly`).
+That's all. When a room picks **Live Stream**, MediaMTX runs `restream.sh youtube`. If the channel isn't live yet,
+rooms show "Waiting for the live stream to start…" and retry, so the picture appears by itself once you go live.
+60 s after the last room leaves, the pull stops. Watch it with `journalctl -u mediamtx -f`.
+Expect YouTube's normal delay (roughly 10–30 s behind the room).
 streamlink is installed in its own venv. Update it each term, because YouTube changes break old versions:
 `sudo /opt/roomcast-server/venv/bin/pip install -U streamlink`.
 Only restream content the school has the right to redistribute internally.
@@ -179,12 +181,49 @@ Or re-run `install.sh --room C14 --force-config …`, which is idempotent.
    **Stop all** returns every room to idle. Wire these to a scheduler (e.g. your bell scheduler logic)
    for exam blocks.
 
+### Classroom touch panels (Source button)
+
+Panel firmware v2.2 and later replaces **Source Search** with **Source** (Laptop (HDMI) / Wireless display / school channels).
+1. Set the plugin's **Code Name** to `Roomcast` and **Script Access** to *External* (or *All*).
+2. Each room's **Name** must match the panel's room label: the Epson component Code Name minus `Proj_`
+   (e.g. `Proj_R101` → `R101`). Case, spaces, `_` and `-` are ignored.
+3. Wire **Select Wireless Input** → the Epson plugin's Screen Mirroring input (alongside Select Projector Input → HDMI).
+4. Rooms with no matching row (e.g. the M8 theatre) keep plain Source Search automatically.
+
+Panel ↔ plugin interface (QRC, per room): write `Source [N]` = `hdmi` | `wireless` | `off` | channel id; read
+`CurrentSource [N]`, `State [N]`, and the global `ChannelList` (JSON). `Source` resets itself to empty after each
+command, so choosing the same source twice still works.
+
 Status: green **Online** = the player answered its last poll, orange **Active** = content requested. Plugin
 **Status** shows a fault if the channel list can't be fetched, and "compromised" if any player is offline.
 
 ---
 
-## 6. Hall feed encoder
+## 6. Hall feed
+
+### 6a. OBS on the hall PC, started on demand (current setup)
+
+ATEM Mini Extreme → USB-C → OBS on the hall PC → media server. OBS is started and stopped remotely: the first room
+that picks **Main Hall** makes the server tell OBS to start sending, and 60 s after the last room leaves it's told to stop.
+OBS just needs to be **open** with the ATEM scene loaded during events.
+
+1. OBS: **Tools → WebSocket Server Settings**: enable, port 4455, set a password. Allow TCP 4455 from the media server
+   through the hall PC's firewall.
+2. Media server: `sudoedit /etc/roomcast-restream/obs-hall.env` and set `OBS_HOST`, `OBS_PASSWORD` and `OBS_OUTPUT`:
+   - `OBS_OUTPUT=stream`: OBS's **Stream** output goes to the media server (Settings → Stream: Custom,
+     `rtmp://media:1935`, key `hall?user=publisher&pass=<password>`). Use this if OBS doesn't also stream to YouTube.
+   - `OBS_OUTPUT=record`: if OBS's Stream button is used for **YouTube**, send the classroom feed through the
+     **Recording** output instead. Settings → Output → Recording → Type **Custom Output (FFmpeg)**, FFmpeg output type
+     **Output to URL**: `rtmp://media:1935/hall?user=publisher&pass=<password>`, container **flv**, video H.264
+     (hardware or libx264) 4500 kbps with a 1 s keyframe interval, audio AAC 128 kbps. Recording is then the classroom
+     feed and Streaming stays free for YouTube. Record locally on the ATEM's USB disk if you need a recording.
+3. If someone starts the output by hand, the server leaves it running when rooms go away. It only stops what it started.
+
+OBS encoder settings: CBR 4500 kbps, keyframe interval 1 s, B-frames 0, 1920×1080 at 25 (or 30) fps to match the ATEM,
+AAC 128 kbps, 48 kHz, Rec. 709 / Limited range.
+
+### 6b. Dedicated hardware encoder (alternative)
+
 
 Put one Blustream **IP250UHD-RX** in the rack as the "broadcast feed" and route the hall source to it via the
 ACM210 (which Q-SYS already controls). Its HDMI output goes into a standalone HDMI→H.264 encoder with SRT or RTMP output.
@@ -210,6 +249,8 @@ Encoder settings:
 |---|---|
 | Projector still shows a signal when idle | `roomcastctl status` → `output_actual` should be `off`. If it's off and the projector still sees a signal, the DP adapter or a forced mode is holding the link up |
 | Content requested, screen stays dark | `output_actual: absent` = no display detected (cable, switcher). Check the projector input |
+| Hall: "Waiting for the Main Hall feed…" forever | OBS not open, WebSocket off/wrong password, or 4455 blocked: `journalctl -u mediamtx -n 30` shows the obs-control lines |
+| Live Stream: always "Waiting…" | Channel not live, wrong `SOURCE_URL`, or the VM can't reach youtube.com: run `sudo -u mediamtx /opt/roomcast-server/restream.sh youtube` to see streamlink's error |
 | Stuck on "Connecting…" | `mpv rtsp://media:8554/<path>` from a PC; on the server: `curl -s 127.0.0.1:9997/v3/paths/list` |
 | Choppy video | `status.stream.hwdec`: if it says "none (software)", the VA-API/V4L2 driver is missing |
 | Q-SYS shows "Rejected: check API token" | Plugin token ≠ `/etc/roomcast/config.toml` token |

@@ -8,12 +8,16 @@
     "hall": {
       "name": "Main Hall",
       "type": "stream",
-      "url": "rtsp://media.stmc.local:8554/hall"
+      "url": "rtsp://media.stmc.local:8554/hall",
+      "connect_timeout": 40,
+      "offline_message": "Waiting for the Main Hall feed to start…"
     },
     "youtube": {
       "name": "Live Stream",
       "type": "stream",
-      "url": "rtsp://media.stmc.local:8554/youtube"
+      "url": "rtsp://media.stmc.local:8554/youtube",
+      "connect_timeout": 40,
+      "offline_message": "Waiting for the live stream to start…"
     },
     "test": {
       "name": "Test Pattern",

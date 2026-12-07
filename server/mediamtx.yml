@@ -57,13 +57,24 @@ paths:
     runOnInit: /opt/roomcast-server/testpattern.sh
     runOnInitRestart: yes
 
-  # Main hall: published by the HDMI encoder fed from an IP250 RX output
-  #   SRT:  srt://media.stmc.local:8890?streamid=publish:hall:publisher:<password>
+  # Main hall: published by OBS on the hall PC (or a hardware encoder).
   #   RTMP: rtmp://media.stmc.local:1935/hall?user=publisher&pass=<password>
+  #   SRT:  srt://media.stmc.local:8890?streamid=publish:hall:publisher:<password>
+  # On demand: the first room that selects Main Hall makes MediaMTX run obs-control.py, which tells
+  # OBS (via obs-websocket) to start sending; 60 s after the last room leaves, OBS is told to stop.
+  # Settings: /etc/roomcast-restream/obs-hall.env. Remove the three run* lines if a hardware
+  # encoder publishes all the time instead.
   hall:
+    runOnDemand: /opt/roomcast-server/venv/bin/python /opt/roomcast-server/obs-control.py /etc/roomcast-restream/obs-hall.env
+    runOnDemandStartTimeout: 30s
+    runOnDemandCloseAfter: 60s
 
-  # YouTube (or other) live restream, published locally by roomcast-restream@youtube
+  # YouTube live: pulled from the channel's /live URL only while at least one room is watching.
+  # Settings: /etc/roomcast-restream/youtube.env
   youtube:
+    runOnDemand: /opt/roomcast-server/restream.sh youtube
+    runOnDemandStartTimeout: 30s
+    runOnDemandCloseAfter: 60s
 
   # Allow ad-hoc paths (e.g. an OBS feed from another room) without editing this file
   all_others:

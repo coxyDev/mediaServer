@@ -5,14 +5,18 @@
 --           "Select Projector Input" trigger OUTPUT pin  -> wire to the Epson plugin's HDMI input button
 --           "Projector Power" INPUT pin                  -> wire from the Epson plugin's power status;
 --                                                           projector off = room content stopped
--- Global:   Channels URL, API token, Broadcast channel to all rooms, Stop all.
+--           "Select Wireless Input" trigger OUTPUT pin   -> wire to the Epson plugin's Screen Mirroring button
+--           "Source" / "CurrentSource"                   -> touch panel interface (hdmi | wireless | off | channel)
+-- Global:   Channels URL, API token, Broadcast channel to all rooms, Stop all,
+--           ChannelList (JSON for touch panels).
+-- Set the component's Code Name to "Roomcast" and Script Access to External (or All) for the panels.
 --
 -- Install: copy to Documents\QSC\Q-Sys Designer\Plugins, restart Designer, drag from Plugins > STMC.
 
 PluginInfo = {
   Name = "STMC~Roomcast Controller",
-  Version = "0.1.0",
-  BuildVersion = "0.1.0.0",
+  Version = "0.2.0",
+  BuildVersion = "0.2.0.0",
   Id = "6a3f1c2e-4b7d-4e8a-9c51-2f0d8e7b9a14",
   Author = "STMC AV",
   Description = "Controls Roomcast classroom content players (exam clock, hall feed, live streams)",
@@ -46,6 +50,8 @@ function GetControls(props)
     { Name = "BroadcastChannel", ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Both" },
     { Name = "BroadcastAll", ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = true, PinStyle = "Input" },
     { Name = "StopAll", ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = true, PinStyle = "Input" },
+    -- JSON list of channels for touch panels: [{"id":"examclock","name":"Exam Clock"}, ...]
+    { Name = "ChannelList", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
     -- per room
     { Name = "RoomName", ControlType = "Text", Count = n },
     { Name = "Host", ControlType = "Text", Count = n },
@@ -57,6 +63,11 @@ function GetControls(props)
     { Name = "State", ControlType = "Indicator", IndicatorType = "Text", Count = n, UserPin = true, PinStyle = "Output" },
     { Name = "SelectProjectorInput", ControlType = "Button", ButtonType = "Trigger", Count = n, UserPin = true, PinStyle = "Output" },
     { Name = "ProjectorPower", ControlType = "Button", ButtonType = "Toggle", Count = n, UserPin = true, PinStyle = "Input" },
+    -- Touch panel interface: write "hdmi", "wireless", "off" or a channel id/name to Source;
+    -- CurrentSource reads back "hdmi" / "wireless" / channel id / "" (nothing selected)
+    { Name = "Source", ControlType = "Text", Count = n, UserPin = true, PinStyle = "Input" },
+    { Name = "CurrentSource", ControlType = "Indicator", IndicatorType = "Text", Count = n, UserPin = true, PinStyle = "Output" },
+    { Name = "SelectWirelessInput", ControlType = "Button", ButtonType = "Trigger", Count = n, UserPin = true, PinStyle = "Output" },
   }
 end
 
@@ -158,6 +169,15 @@ if Controls then
     return n
   end
 
+  -- What the room is showing, as far as Roomcast knows: "hdmi", "wireless", a channel id, or ""
+  local function setCurrent(i, v)
+    v = v or ""
+    if ctl("CurrentSource", i).String ~= v then ctl("CurrentSource", i).String = v end
+  end
+  local function isLocalSource(v)
+    return v == "hdmi" or v == "wireless"
+  end
+
   local function updateGlobalStatus()
     local configured, up = 0, 0
     for i = 1, N do
@@ -191,6 +211,12 @@ if Controls then
     local state = isnull(st.state) and "unknown" or st.state
     local name = isnull(st.channel_name) and "" or st.channel_name
     ctl("Active", i).Boolean = (state ~= "idle")
+    -- keep CurrentSource in step with the player (covers broadcasts, Stop all, Q-SYS UI)
+    if state ~= "idle" and not isnull(st.channel) then
+      setCurrent(i, st.channel)
+    elseif state == "idle" and not isLocalSource(ctl("CurrentSource", i).String) then
+      setCurrent(i, "")
+    end
     local text
     if state == "idle" then
       text = "Idle (output off)"
@@ -247,6 +273,7 @@ if Controls then
     request(i, "POST", "/play", json.encode({ channel = cid }), function(code, resp)
       if code == 200 then
         ctl("SelectProjectorInput", i):Trigger()   -- projector -> HDMI input via wiring
+        setCurrent(i, cid)
         applyStatus(i, resp and resp.status)
       elseif code == 401 then
         ctl("State", i).String = "Rejected: check API token"
@@ -302,6 +329,12 @@ if Controls then
       end
       table.sort(list)
       setChoices(list)
+      -- publish for touch panels, in display order
+      local parts = {}
+      for _, name in ipairs(list) do
+        parts[#parts + 1] = json.encode({ id = channelIds[name], name = name })
+      end
+      Controls.ChannelList.String = "[" .. table.concat(parts, ",") .. "]"
       channelsOk = true
       dbg("loaded", #list, "channels")
       updateGlobalStatus()
@@ -315,6 +348,31 @@ if Controls then
     return channelIds[str] or (channelNames[str] and str) or str
   end
 
+  -- Touch panel "Source" choices.
+  --   hdmi     -> player dark (auto-switcher falls back to the wall plate), projector -> HDMI
+  --   wireless -> player dark, projector -> Screen Mirroring
+  --   off      -> player dark, projector input untouched
+  --   other    -> treated as a channel id or display name
+  local function selectSource(i, v)
+    local key = v:lower()
+    if key == "hdmi" or key == "laptop" then
+      stop(i)
+      ctl("SelectProjectorInput", i):Trigger()
+      setCurrent(i, "hdmi")
+    elseif key == "wireless" or key == "mirroring" or key == "screen mirroring" then
+      stop(i)
+      ctl("SelectWirelessInput", i):Trigger()
+      setCurrent(i, "wireless")
+    elseif key == "off" or key == "stop" then
+      stop(i)
+      setCurrent(i, "")
+    else
+      local cid = resolve(v)
+      ctl("Channel", i).String = channelNames[cid] or cid
+      play(i, cid)
+    end
+  end
+
   -- wiring
   for i = 1, N do
     ctl("Play", i).EventHandler = function() play(i, resolve(ctl("Channel", i).String)) end
@@ -323,7 +381,15 @@ if Controls then
       if not c.Boolean then
         dbg(roomLabel(i), "projector off -> stop")
         stop(i)
+        setCurrent(i, "")
       end
+    end
+    ctl("Source", i).EventHandler = function(c)
+      local v = (c.String or ""):match("^%s*(.-)%s*$")
+      if v == "" then return end
+      c.String = ""   -- re-arm, so choosing the same source again still registers as a change
+      dbg(roomLabel(i), "source ->", v)
+      selectSource(i, v)
     end
     ctl("Host", i).EventHandler = function() poll(i) end
   end

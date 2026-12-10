@@ -32,6 +32,7 @@ import html
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import socket
@@ -48,7 +49,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 log = logging.getLogger("roomcastd")
 
 WS_WEB = "1"
@@ -84,7 +85,7 @@ DEFAULTS: dict = {
     "mpv": {
         "binary": "mpv",
         "hwdec": "auto-safe",
-        "audio_device": "auto",
+        "audio_device": "hdmi",       # "hdmi" = connected HDMI/DP port, found at playback
         "volume": 100,
         "extra_args": [],
     },
@@ -330,6 +331,7 @@ class Mpv:
         self.volume = int(m["volume"])
         self.extra = list(m["extra_args"])
         self.sock = runtime_dir / "roomcast-mpv.sock"
+        self.current_audio: str | None = None
         self.proc: subprocess.Popen | None = None
         self._req = 0
 
@@ -363,8 +365,14 @@ class Mpv:
             args.append("--rtsp-transport=tcp")
         if low_latency:
             args.append("--profile=low-latency")
-        if self.audio_device and self.audio_device != "auto":
-            args.append(f"--audio-device={self.audio_device}")
+        dev = self.audio_device
+        if dev == "hdmi":
+            dev = detect_hdmi_audio()
+            if not dev:
+                log.warning("no connected HDMI/DP audio output found - using mpv default audio")
+        if dev and dev != "auto":
+            args.append(f"--audio-device={dev}")
+        self.current_audio = dev or "auto"
         args += self.extra + (extra or [])
         args += ["--", url]
         log.info("starting mpv: %s", url)
@@ -403,6 +411,41 @@ class Mpv:
         except (OSError, socket.timeout):
             return None
         return None
+
+
+def detect_hdmi_audio(run=subprocess.run, asound: Path = Path("/proc/asound")) -> str | None:
+    """
+    Find the ALSA device for the HDMI/DP port that has a display connected.
+
+    Intel (HDA and SOF) cards expose one PCM per HDMI/DP pin plus a jack control
+    "HDMI/DP,pcm=N Jack" that is "on" only for the connected port - so we pick that PCM.
+    Raspberry Pi: vc4hdmi0 (the HDMI0 port next to the power socket).
+    Returns an mpv --audio-device value, or None to leave mpv on its default.
+    """
+    cards = []
+    for d in sorted(asound.glob("card[0-9]*")):
+        try:
+            cards.append((d.name[4:], (d / "id").read_text().strip()))
+        except OSError:
+            continue
+    for _num, cid in cards:
+        if cid.startswith("vc4hdmi"):
+            return f"alsa/hdmi:CARD={cid},DEV=0"
+    for num, cid in cards:
+        try:
+            out = run(["amixer", "-c", num, "controls"], capture_output=True, text=True, timeout=3).stdout
+        except Exception:  # noqa: BLE001
+            continue
+        for m in re.finditer(r"numid=(\d+),iface=CARD,name='HDMI/DP,pcm=(\d+) Jack'", out):
+            numid, pcm = m.groups()
+            try:
+                val = run(["amixer", "-c", num, "cget", f"numid={numid}"],
+                          capture_output=True, text=True, timeout=3).stdout
+            except Exception:  # noqa: BLE001
+                continue
+            if re.search(r"^\s*: values=on", val, re.M):
+                return f"alsa/plughw:CARD={cid},DEV={pcm}"
+    return None
 
 
 def _terminate(proc: subprocess.Popen, name: str) -> None:
@@ -645,6 +688,7 @@ class Player:
                 "uptime_s": int(time.monotonic() - self.started),
                 "channels_source": self.channels.source,
                 "channels_count": len(self.channels.all()),
+                "audio_device": self.mpv.current_audio,
                 "stream": self.stream_stats if self.state == "playing" and self.channel
                 and self.channel["type"] == "stream" else None,
             }

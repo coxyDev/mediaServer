@@ -126,12 +126,16 @@ Pi 4 extras:
   V4L2 decoder. Check with `roomcastctl status` while a stream plays: `stream.hwdec` should read `v4l2m2m-copy`.
 - `--pi-force-hdmi` keeps HDMI enabled even if the projector was off at boot. **Test with and without it**
   (trial test 1): forcing the mode must still give "No Signal" when idle.
-- Audio: run `sudo -u roomcast mpv --audio-device=help`, then set e.g.
-  `audio_device = "alsa/hdmi:CARD=vc4hdmi0,DEV=0"` in `/etc/roomcast/config.toml`.
+- Audio: HDMI0 is used automatically.
 - When the configuration is final, make the SD card read-only: `sudo raspi-config nonint do_overlayfs 0 && sudo reboot`
   (run it again with `1` to make changes). Use high-endurance cards regardless.
 
-What the installer does: installs sway, Chromium, mpv (plus VA-API drivers on Intel); creates a locked `roomcast` user
+**Audio** is automatic: with `audio_device = "hdmi"` (the default) the player checks which HDMI/DP port has a
+display connected each time a stream starts, and sends sound there. `roomcastctl status` shows the device it chose
+under `audio_device`. On Intel laptops the installer also adds `firmware-sof-signed`, which needs Debian's
+*non-free-firmware* component (enabled by default on Debian 12+ installs). If `aplay -l` lists no cards, enable it.
+
+What the installer does: installs sway, Chromium, mpv (plus VA-API drivers and audio firmware on Intel); creates a locked `roomcast` user
 that autologins on tty1 and starts sway; sway starts `roomcastd` as a systemd user service (restarted if it
 exits); disables suspend and lid actions. The display output is **off** after boot.
 
@@ -167,13 +171,21 @@ Or re-run `install.sh --room C14 --force-config …`, which is idempotent.
 1. Copy `qsys/roomcast.qplug` to `Documents\QSC\Q-Sys Designer\Plugins\` and restart Designer.
    It appears under **Plugins → STMC → Roomcast Controller**.
 2. Properties: **Room Count** (one plugin can drive all 55, or use one per building), **Poll Interval**, **Player Port** (8080).
-3. In the plugin: set **Channels URL** (same `channels.json`) and **Token**. For each room, set **Name** and **Host** (`rc-b12.stmc.local` or IP).
-4. **Wiring, per room:**
-   - **Select Projector Input** (trigger output pin) → that room's Epson plugin **HDMI input** button
-     (the input the auto-switcher feeds). It fires on every successful Play, so the projector always ends up
-     on the player, even if it was on Miracast.
-   - Epson plugin **power status** (boolean) → **Projector Power** (input pin). When the projector turns off,
-     that room's content stops, so the next class starts with auto-switching working.
+3. In the plugin: set **Channels URL** (same `channels.json`) and **Token**.
+4. **Rooms and projectors, no wiring needed (v0.3):**
+   - Plugin **Properties**:
+     - **Projector Prefix**: `Proj_` (the start of every Epson component's Code Name).
+     - **Epson HDMI Input**: the Epson plugin control that selects the HDMI input the auto-switcher feeds. Either a
+       button name (e.g. `InputHDMI1`) or `ControlName=value` for a combo box (e.g. `Input=HDMI1`).
+     - **Epson Wireless Input**: the same for Screen Mirroring (e.g. `Input=Screen Mirroring`).
+     - **Epson Power Status**: the power status control. When a projector turns off, that room's content stops.
+     - **Player Host Pattern** (optional): e.g. `rc-{room}.stmc.local`, used when a room's Host is blank.
+     The exact Epson control names are the ones your touch panel prints to Serial on first run (`CTL_*` defines).
+   - Press **Discover rooms**: every empty row is filled with a room found from the `Proj_*` components
+     (`Proj_R101` → `R101`). Clear any you don't want, e.g. M8.
+   - Fill in **Host** for rooms that have a player (or use the host pattern). Rooms without a player just show Offline.
+   - Every Epson component needs **Script Access = All**, so the plugin (script) and the panels (external) can both reach it.
+   - The old per-room pins (Select Projector Input, Select Wireless Input, Projector Power) still work if you'd rather wire.
 5. **Touch panel / UCI:** expose each room's **Channel**, **Play** and **Stop** as Named Controls (or UCI buttons).
    **Channel** accepts the display name ("Exam Clock") *or* the channel id ("examclock"), so an ESP32 panel
    button can set `Channel = examclock` and pulse `Play`.
@@ -187,7 +199,7 @@ Panel firmware v2.2 and later replaces **Source Search** with **Source** (Laptop
 1. Set the plugin's **Code Name** to `Roomcast` and **Script Access** to *External* (or *All*).
 2. Each room's **Name** must match the panel's room label: the Epson component Code Name minus `Proj_`
    (e.g. `Proj_R101` → `R101`). Case, spaces, `_` and `-` are ignored.
-3. Wire **Select Wireless Input** → the Epson plugin's Screen Mirroring input (alongside Select Projector Input → HDMI).
+3. Set **Epson Wireless Input** in the plugin properties (see step 4 above). No wiring needed.
 4. Rooms with no matching row (e.g. the M8 theatre) keep plain Source Search automatically.
 
 Panel ↔ plugin interface (QRC, per room): write `Source [N]` = `hdmi` | `wireless` | `off` | channel id; read

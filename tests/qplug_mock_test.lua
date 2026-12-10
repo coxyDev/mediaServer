@@ -76,6 +76,32 @@ Controls.Host[1].String = "10.0.0.1"
 Controls.Host[2].String = "10.0.0.2"   -- offline (no response)
 Controls.RoomName[1].String = "B12"
 
+-- mock projector components (Epson plugin instances), found by Code Name
+local projectors = {}
+local function newProj(name)
+  projectors[name] = { InputHDMI = newCtl("InputHDMI"), Input = newCtl("Input"), PowerStatus = newCtl("PowerStatus") }
+  projectors[name].PowerStatus.String = "On"
+  return projectors[name]
+end
+newProj("Proj_B12"); newProj("Proj_C14"); newProj("Proj_M8")
+Component = {
+  New = function(name)
+    local p = projectors[name]
+    if not p then error("no component " .. name) end
+    return setmetatable({}, { __index = function(_, k)
+      local c = p[k]; if not c then error("no control " .. k) end; return c end })
+  end,
+  GetComponents = function()
+    local t = { { Name = "Roomcast" }, { Name = "Bell_Scheduler" } }
+    for n in pairs(projectors) do t[#t + 1] = { Name = n } end
+    return t
+  end,
+}
+Properties["Epson HDMI Input"].Value = "InputHDMI"
+Properties["Epson Wireless Input"].Value = "Input=Screen Mirroring"
+Properties["Epson Power Status"].Value = "PowerStatus"
+Properties["Player Host Pattern"].Value = "rc-{room}.stmc.local"
+
 -- run plugin runtime
 dofile(plug)
 
@@ -164,6 +190,46 @@ Controls.CurrentSource[1].String = "hdmi"
 Controls.ProjectorPower[1].Boolean = false
 Controls.ProjectorPower[1].EventHandler(Controls.ProjectorPower[1])
 assert(Controls.CurrentSource[1].String == "", "cleared on projector off")
+
+-------------------------------------------------------------------- v0.3: projectors by Code Name
+-- HDMI input button on Proj_B12 was triggered by the channel/hdmi selections above
+assert(projectors["Proj_B12"].InputHDMI.triggered >= 3, "epson HDMI trigger " .. projectors["Proj_B12"].InputHDMI.triggered)
+-- wireless spec "Input=Screen Mirroring" sets a string control
+Controls.Source[1].String = "wireless"
+Controls.Source[1].EventHandler(Controls.Source[1])
+assert(projectors["Proj_B12"].Input.String == "Screen Mirroring", "epson wireless string")
+
+-- Epson power status: warming up -> no stop; standby -> stop + clear
+Controls.CurrentSource[1].String = "examclock"
+local pc = projectors["Proj_B12"].PowerStatus
+before = #calls
+pc.String = "Warming Up"; pc.EventHandler(pc)
+assert(#calls == before, "no stop while warming up")
+pc.String = "Standby"; pc.EventHandler(pc)
+assert(calls[before + 1]:find("POST http://10.0.0.1:8080/stop", 1, true), "stop on epson standby")
+assert(Controls.CurrentSource[1].String == "", "cleared on epson standby")
+pc.String = "Standby"; before = #calls; pc.EventHandler(pc)
+assert(#calls == before, "no repeat stop while already off")
+
+-- host pattern: room with a name but no Host uses rc-{room}.stmc.local
+Controls.Host[3].String = ""
+Controls.RoomName[3].String = "C14"
+Controls.RoomName[3].EventHandler(Controls.RoomName[3])
+assert(calls[#calls]:find("GET http://rc-c14.stmc.local:8080/status", 1, true), calls[#calls])
+
+-- discovery fills empty rows (room 2 has no name yet) with remaining Proj_* rooms, sorted
+Controls.RoomName[3].String = ""
+Controls.DiscoverRooms.EventHandler(Controls.DiscoverRooms)
+assert(Controls.RoomName[2].String == "C14" and Controls.RoomName[3].String == "M8",
+  Controls.RoomName[2].String .. "/" .. Controls.RoomName[3].String)
+assert(Controls.RoomName[1].String == "B12", "existing row untouched")
+assert(Controls.Status.String:find("Discovered 2", 1, true), Controls.Status.String)
+
+-- missing projector component -> no crash, room still works
+Controls.RoomName[1].String = "NOPE"
+Controls.RoomName[1].EventHandler(Controls.RoomName[1])
+Controls.Source[1].String = "hdmi"
+Controls.Source[1].EventHandler(Controls.Source[1])
 
 -- timers created
 assert(#timers == 2 and timers[1].s > 0, "timers")

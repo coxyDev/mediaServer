@@ -13,7 +13,8 @@
 #   --token TOKEN         API token Q-SYS will send (required)
 #   --channels-url URL    central channels.json (required)
 #   --preload ID          web channel to keep loaded while idle   (default: examclock)
-#   --audio DEVICE        mpv audio device, e.g. alsa/hdmi:CARD=vc4hdmi0,DEV=0 (default: auto)
+#   --audio DEVICE        "hdmi" (default) = find the connected HDMI/DP port automatically at playback,
+#                         "auto" = mpv's default device, or a fixed mpv device e.g. alsa/plughw:CARD=PCH,DEV=3
 #   --hostname NAME       also set the system hostname (e.g. rc-b12)
 #   --pi-force-hdmi       Pi only: force HDMI on at boot even if the projector is off
 #   --force-config        overwrite an existing /etc/roomcast/config.toml
@@ -21,7 +22,7 @@
 # Re-running is safe: code, sway config and units are updated; config is kept unless --force-config.
 set -euo pipefail
 
-ROOM="" TOKEN="" CHANNELS_URL="" PRELOAD="examclock" AUDIO="auto" NEW_HOSTNAME=""
+ROOM="" TOKEN="" CHANNELS_URL="" PRELOAD="examclock" AUDIO="" NEW_HOSTNAME=""
 PI_FORCE_HDMI=0 FORCE_CONFIG=0
 USER_NAME="roomcast"
 
@@ -59,14 +60,17 @@ info "Platform: $(. /etc/os-release; echo "$PRETTY_NAME") / $ARCH / $([[ $IS_PI 
 info "Installing packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-CHROME_PKG="chromium"
-if ! apt-cache policy chromium 2>/dev/null | grep -q 'Candidate: [0-9]'; then
-  CHROME_PKG="chromium-browser"
-fi
-PKGS=(sway mpv python3 curl ca-certificates fonts-dejavu-core "$CHROME_PKG")
+PKGS=(sway mpv python3 curl ca-certificates fonts-dejavu-core chromium alsa-utils)
 if [[ $IS_PI -eq 0 && ( "$ARCH" == "amd64" || "$ARCH" == "i386" ) ]]; then
   # VA-API drivers for hardware decode (Intel Gen8+ uses iHD; vainfo is for checking)
   PKGS+=(intel-media-va-driver mesa-va-drivers vainfo)
+  # Audio firmware for 11th-gen+ Intel laptops (Sound Open Firmware). Lives in non-free-firmware.
+  if apt-cache policy firmware-sof-signed 2>/dev/null | grep -q 'Candidate: [0-9]'; then
+    PKGS+=(firmware-sof-signed)
+  else
+    echo "WARNING: firmware-sof-signed not available - enable the non-free-firmware component in"
+    echo "         /etc/apt/sources.list if this machine has no sound cards (aplay -l shows nothing)."
+  fi
 fi
 apt-get install -y -q --no-install-recommends "${PKGS[@]}"
 
@@ -84,6 +88,11 @@ for g in video render audio input; do
   if getent group "$g" >/dev/null; then usermod -aG "$g" "$USER_NAME"; fi
 done
 HOME_DIR="$(getent passwd "$USER_NAME" | cut -d: -f6)"
+# Let the admin who ran the installer use roomcastctl without sudo (it reads the token from the config)
+if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" && "$SUDO_USER" != "$USER_NAME" ]]; then
+  usermod -aG "$USER_NAME" "$SUDO_USER"
+  info "Added $SUDO_USER to the $USER_NAME group (log out and back in for roomcastctl to work without sudo)"
+fi
 
 # --------------------------------------------------------------------------- files
 info "Installing roomcastd"
@@ -100,7 +109,7 @@ if [[ ! -f /etc/roomcast/config.toml || $FORCE_CONFIG -eq 1 ]]; then
       -e "s|@TOKEN@|$(esc "$TOKEN")|" \
       -e "s|@CHANNELS_URL@|$(esc "$CHANNELS_URL")|" \
       -e "s|@PRELOAD@|$(esc "$PRELOAD")|" \
-      -e "s|@AUDIO@|$(esc "$AUDIO")|" \
+      -e "s|@AUDIO@|$(esc "${AUDIO:-hdmi}")|" \
       "$SRC/config.example.toml" > /etc/roomcast/config.toml
   chown root:"$USER_NAME" /etc/roomcast/config.toml
   chmod 640 /etc/roomcast/config.toml
@@ -110,6 +119,14 @@ if [[ ! -f /etc/roomcast/config.toml || $FORCE_CONFIG -eq 1 ]]; then
   fi
 else
   info "Keeping existing /etc/roomcast/config.toml (use --force-config to replace)"
+  if [[ -n "$AUDIO" ]]; then
+    info "Setting audio_device = \"$AUDIO\""
+    sed -i "s|^audio_device = .*|audio_device = \"$AUDIO\"|" /etc/roomcast/config.toml
+  elif grep -q '^audio_device = "auto"' /etc/roomcast/config.toml; then
+    info "Switching audio from 'auto' to automatic HDMI detection"
+    sed -i 's|^audio_device = "auto".*|audio_device = "hdmi"              # connected HDMI/DP port, detected at playback|' \
+      /etc/roomcast/config.toml
+  fi
 fi
 python3 -c 'import tomllib,sys; tomllib.load(open("/etc/roomcast/config.toml","rb"))' \
   || die "/etc/roomcast/config.toml is not valid TOML"
@@ -232,5 +249,5 @@ if [[ $IS_PI -eq 1 ]]; then
   echo
   echo "    Pi: once the trial config is final, make the SD card read-only:"
   echo "        sudo raspi-config nonint do_overlayfs 0 && sudo reboot"
-  echo "    Pi audio: list devices with  sudo -u $USER_NAME mpv --audio-device=help"
+  echo "    Pi audio: HDMI0 is used automatically; force another with --audio"
 fi

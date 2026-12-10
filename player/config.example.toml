@@ -23,7 +23,7 @@ preload_channel = "@PRELOAD@"      # web channel kept loaded while idle so it ap
 reconcile_seconds = 5              # how often the output power state is re-checked (hotplug safety)
 
 [chromium]
-binary = "auto"                    # chromium / chromium-browser, auto-detected
+binary = "auto"                    # chromium, auto-detected
 debug_port = 9222                  # localhost only
 profile_dir = "/var/lib/roomcast/chromium"
 fresh_profile = true               # wipe the profile on every launch (no restore bubbles, no junk)
@@ -33,7 +33,8 @@ extra_args = []
 [mpv]
 binary = "mpv"
 hwdec = "auto-safe"                # VA-API on Intel, V4L2 on the Pi 4
-audio_device = "@AUDIO@"           # "auto", or e.g. "alsa/hdmi:CARD=vc4hdmi0,DEV=0" - list with: mpv --audio-device=help
+audio_device = "@AUDIO@"           # "hdmi" = connected HDMI/DP port, detected each time a stream starts
+                                   # "auto" = mpv default; or a fixed device - list with: mpv --audio-device=help
 volume = 100
 extra_args = []
 

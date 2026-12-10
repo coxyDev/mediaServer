@@ -2,11 +2,19 @@
 -- Controls Roomcast classroom players (roomcastd) over HTTP.
 --
 -- Per room: Channel select, Play, Stop, Online/Active LEDs, State text,
---           "Select Projector Input" trigger OUTPUT pin  -> wire to the Epson plugin's HDMI input button
---           "Projector Power" INPUT pin                  -> wire from the Epson plugin's power status;
---                                                           projector off = room content stopped
---           "Select Wireless Input" trigger OUTPUT pin   -> wire to the Epson plugin's Screen Mirroring button
---           "Source" / "CurrentSource"                   -> touch panel interface (hdmi | wireless | off | channel)
+--           "Source" / "CurrentSource"  -> touch panel interface (hdmi | wireless | off | channel)
+--
+-- Projectors (v0.3): NO WIRING NEEDED. Each room's projector is found by Code Name
+--   <Projector Prefix><Room Name>   e.g. "Proj_" + "R101" -> Proj_R101   (spaces -> "_")
+-- and driven by script, using the Epson control names set in the plugin Properties:
+--   HDMI input / Wireless input  : a button name ("InputHDMI1") or name=value ("Input=HDMI1")
+--   Power status                 : projector going off clears the room's content
+-- Every Epson component needs Script Access = All (the touch panels need External as well).
+-- The old per-room pins (Select Projector Input, Select Wireless Input, Projector Power) still work
+-- if you prefer wiring.
+--
+-- "Discover rooms" fills empty rows with every Proj_* component in the design.
+-- "Player Host Pattern" (e.g. rc-{room}.stmc.local) is used when a room's Host is left blank.
 -- Global:   Channels URL, API token, Broadcast channel to all rooms, Stop all,
 --           ChannelList (JSON for touch panels).
 -- Set the component's Code Name to "Roomcast" and Script Access to External (or All) for the panels.
@@ -15,8 +23,8 @@
 
 PluginInfo = {
   Name = "STMC~Roomcast Controller",
-  Version = "0.2.0",
-  BuildVersion = "0.2.0.0",
+  Version = "0.3.0",
+  BuildVersion = "0.3.0.0",
   Id = "6a3f1c2e-4b7d-4e8a-9c51-2f0d8e7b9a14",
   Author = "STMC AV",
   Description = "Controls Roomcast classroom content players (exam clock, hall feed, live streams)",
@@ -35,6 +43,11 @@ function GetProperties()
     { Name = "Room Count", Type = "integer", Min = 1, Max = 64, Value = 2 },
     { Name = "Poll Interval (s)", Type = "integer", Min = 2, Max = 60, Value = 5 },
     { Name = "Player Port", Type = "integer", Min = 1, Max = 65535, Value = 8080 },
+    { Name = "Projector Prefix", Type = "string", Value = "Proj_" },
+    { Name = "Epson HDMI Input", Type = "string", Value = "" },
+    { Name = "Epson Wireless Input", Type = "string", Value = "" },
+    { Name = "Epson Power Status", Type = "string", Value = "" },
+    { Name = "Player Host Pattern", Type = "string", Value = "" },
     { Name = "Debug", Type = "boolean", Value = false },
   }
 end
@@ -52,6 +65,7 @@ function GetControls(props)
     { Name = "StopAll", ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = true, PinStyle = "Input" },
     -- JSON list of channels for touch panels: [{"id":"examclock","name":"Exam Clock"}, ...]
     { Name = "ChannelList", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "DiscoverRooms", ControlType = "Button", ButtonType = "Trigger", Count = 1 },
     -- per room
     { Name = "RoomName", ControlType = "Text", Count = n },
     { Name = "Host", ControlType = "Text", Count = n },
@@ -93,6 +107,8 @@ function GetControlLayout(props)
   layout["RefreshChannels"] = { PrettyName = "Global~Refresh Channels", Style = "Button", Legend = "Refresh",
     Position = { 645, 24 }, Size = { 60, 18 } }
   layout["Status"] = { PrettyName = "Global~Status", Style = "Text", Position = { 10, 48 }, Size = { 420, 18 } }
+  layout["DiscoverRooms"] = { PrettyName = "Global~Discover Rooms", Style = "Button", Legend = "Discover rooms",
+    Position = { 440, 48 }, Size = { 110, 18 } }
 
   label("Broadcast", 10, 72, 90, 18)
   layout["BroadcastChannel"] = { PrettyName = "Global~Broadcast Channel", Style = "ComboBox",
@@ -131,6 +147,11 @@ if Controls then
   local POLL = Properties["Poll Interval (s)"].Value
   local PORT = Properties["Player Port"].Value
   local DEBUG = Properties["Debug"].Value
+  local PREFIX = Properties["Projector Prefix"].Value
+  local SPEC_HDMI = Properties["Epson HDMI Input"].Value
+  local SPEC_WIRELESS = Properties["Epson Wireless Input"].Value
+  local CTL_POWER = Properties["Epson Power Status"].Value
+  local HOST_PATTERN = Properties["Player Host Pattern"].Value
 
   local channelIds = {}     -- display name -> channel id
   local channelNames = {}   -- channel id -> display name
@@ -154,6 +175,10 @@ if Controls then
 
   local function baseUrl(i)
     local host = ctl("Host", i).String:gsub("%s+", "")
+    if host == "" and HOST_PATTERN ~= "" then
+      local room = ctl("RoomName", i).String:lower():gsub("[^%w%-]", "")
+      if room ~= "" then host = HOST_PATTERN:gsub("{room}", room) end
+    end
     if host == "" then return nil end
     if not host:find(":") then host = host .. ":" .. PORT end
     return "http://" .. host
@@ -176,6 +201,87 @@ if Controls then
   end
   local function isLocalSource(v)
     return v == "hdmi" or v == "wireless"
+  end
+
+  ------------------------------------------------------------------ projectors (by Code Name)
+  local projCache = {}   -- room index -> { name = "Proj_R101", comp = <component> }
+
+  local function projName(i)
+    local room = ctl("RoomName", i).String:match("^%s*(.-)%s*$")
+    if room == "" then return nil end
+    return PREFIX .. (room:gsub("%s+", "_"))
+  end
+
+  local function projector(i)
+    local name = projName(i)
+    if not name then return nil end
+    local cached = projCache[i]
+    if cached and cached.name == name then return cached.comp end
+    local ok, comp = pcall(Component.New, name)
+    if not ok or not comp then
+      dbg("projector component not found:", name)
+      return nil
+    end
+    projCache[i] = { name = name, comp = comp }
+    return comp
+  end
+
+  -- spec: "ButtonName" (triggered) or "ControlName=value" (string set)
+  local function fireSpec(i, spec, what)
+    if spec == nil or spec == "" then return end
+    local comp = projector(i)
+    if not comp then return end
+    local cname, value = spec:match("^%s*([^=]-)%s*=%s*(.-)%s*$")
+    local ok, err = pcall(function()
+      if cname then
+        comp[cname].String = value
+      else
+        comp[spec]:Trigger()
+      end
+    end)
+    if not ok then
+      dbg(roomLabel(i), what, "failed on", projName(i), err)
+      ctl("State", i).String = "Projector control '" .. spec .. "' failed - check Script Access / name"
+    end
+  end
+
+  local function powerIsOff(c)
+    local s = tostring(c.String or ""):lower()
+    if s == "true" or s == "on" or s == "1" then return false end
+    if s == "false" or s == "off" or s == "0" or s:find("standby", 1, true) or s:find("cool", 1, true) then
+      return true
+    end
+    if s ~= "" then return false end          -- "Warming Up", "Lamp On" ...
+    return (c.Value or 0) < 0.5
+  end
+
+  local wasOff = {}
+  local onProjectorOff   -- set below (needs stop())
+
+  local function watchPower(i)
+    if CTL_POWER == "" then return end
+    local comp = projector(i)
+    if not comp then return end
+    local ok, err = pcall(function()
+      local c = comp[CTL_POWER]
+      wasOff[i] = powerIsOff(c)
+      c.EventHandler = function(pc)
+        local off = powerIsOff(pc)
+        if off and not wasOff[i] and onProjectorOff then onProjectorOff(i) end
+        wasOff[i] = off
+      end
+    end)
+    if not ok then dbg(roomLabel(i), "cannot watch power on", projName(i), err) end
+  end
+
+  local function selectInput(i, which)
+    if which == "wireless" then
+      ctl("SelectWirelessInput", i):Trigger()
+      fireSpec(i, SPEC_WIRELESS, "wireless input")
+    else
+      ctl("SelectProjectorInput", i):Trigger()
+      fireSpec(i, SPEC_HDMI, "HDMI input")
+    end
   end
 
   local function updateGlobalStatus()
@@ -272,7 +378,7 @@ if Controls then
     ctl("State", i).String = "Requesting " .. (channelNames[cid] or cid) .. "..."
     request(i, "POST", "/play", json.encode({ channel = cid }), function(code, resp)
       if code == 200 then
-        ctl("SelectProjectorInput", i):Trigger()   -- projector -> HDMI input via wiring
+        selectInput(i, "hdmi")   -- projector -> HDMI (switcher output)
         setCurrent(i, cid)
         applyStatus(i, resp and resp.status)
       elseif code == 401 then
@@ -357,11 +463,11 @@ if Controls then
     local key = v:lower()
     if key == "hdmi" or key == "laptop" then
       stop(i)
-      ctl("SelectProjectorInput", i):Trigger()
+      selectInput(i, "hdmi")
       setCurrent(i, "hdmi")
     elseif key == "wireless" or key == "mirroring" or key == "screen mirroring" then
       stop(i)
-      ctl("SelectWirelessInput", i):Trigger()
+      selectInput(i, "wireless")
       setCurrent(i, "wireless")
     elseif key == "off" or key == "stop" then
       stop(i)
@@ -373,16 +479,57 @@ if Controls then
     end
   end
 
+  onProjectorOff = function(i)
+    dbg(roomLabel(i), "projector off -> stop")
+    stop(i)
+    setCurrent(i, "")
+  end
+
+  -- Fill empty rows with every projector component (Code Name starting with the prefix)
+  local function discoverRooms()
+    local ok, comps = pcall(Component.GetComponents)
+    if not ok or type(comps) ~= "table" then
+      Controls.Status.Value = 2
+      Controls.Status.String = "Discover failed: Component.GetComponents unavailable"
+      return
+    end
+    local have, found = {}, {}
+    for i = 1, N do
+      local n = ctl("RoomName", i).String
+      if n ~= "" then have[n:lower()] = true end
+    end
+    for _, c in ipairs(comps) do
+      local name = c.Name or ""
+      if name:sub(1, #PREFIX) == PREFIX then
+        local room = name:sub(#PREFIX + 1):gsub("_", " ")
+        if room ~= "" and not have[room:lower()] then table.insert(found, room) end
+      end
+    end
+    table.sort(found)
+    local added, k = 0, 1
+    for i = 1, N do
+      if k > #found then break end
+      if ctl("RoomName", i).String == "" then
+        ctl("RoomName", i).String = found[k]
+        projCache[i] = nil
+        watchPower(i)
+        k = k + 1
+        added = added + 1
+      end
+    end
+    local left = #found - added
+    Controls.Status.Value = left > 0 and 1 or 0
+    Controls.Status.String = string.format("Discovered %d new room(s)%s", added,
+      left > 0 and string.format(" - %d more than Room Count allows", left) or "")
+  end
+  Controls.DiscoverRooms.EventHandler = discoverRooms
+
   -- wiring
   for i = 1, N do
     ctl("Play", i).EventHandler = function() play(i, resolve(ctl("Channel", i).String)) end
     ctl("Stop", i).EventHandler = function() stop(i) end
     ctl("ProjectorPower", i).EventHandler = function(c)
-      if not c.Boolean then
-        dbg(roomLabel(i), "projector off -> stop")
-        stop(i)
-        setCurrent(i, "")
-      end
+      if not c.Boolean then onProjectorOff(i) end
     end
     ctl("Source", i).EventHandler = function(c)
       local v = (c.String or ""):match("^%s*(.-)%s*$")
@@ -392,6 +539,11 @@ if Controls then
       selectSource(i, v)
     end
     ctl("Host", i).EventHandler = function() poll(i) end
+    ctl("RoomName", i).EventHandler = function()
+      projCache[i] = nil
+      watchPower(i)
+      poll(i)
+    end
   end
   Controls.RefreshChannels.EventHandler = loadChannels
   Controls.ChannelsURL.EventHandler = loadChannels
@@ -424,5 +576,8 @@ if Controls then
   channelTimer:Start(300)
 
   loadChannels()
-  for i = 1, N do poll(i) end
+  for i = 1, N do
+    watchPower(i)
+    poll(i)
+  end
 end

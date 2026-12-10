@@ -10,8 +10,14 @@
 #
 # Options:
 #   --room NAME           room label (required)
-#   --token TOKEN         API token Q-SYS will send (required)
-#   --channels-url URL    central channels.json (required)
+#   --site SOURCE         load TOKEN and CHANNELS_URL from a site file instead of typing them:
+#                           stmcadmin@10.239.109.193:/etc/roomcast/site.env   (scp - recommended)
+#                           https://webserver/roomcast/site.env               (restrict it in Apache!)
+#                           /path/to/site.env                                 (local file / USB)
+#                         A site.env next to this script is loaded automatically.
+#                         Env vars ROOMCAST_TOKEN / ROOMCAST_CHANNELS_URL also work.
+#   --token TOKEN         API token Q-SYS will send (overrides the site file)
+#   --channels-url URL    central channels.json (overrides the site file)
 #   --preload ID          web channel to keep loaded while idle   (default: examclock)
 #   --audio DEVICE        "hdmi" (default) = find the connected HDMI/DP port automatically at playback,
 #                         "auto" = mpv's default device, or a fixed mpv device e.g. alsa/plughw:CARD=PCH,DEV=3
@@ -22,7 +28,7 @@
 # Re-running is safe: code, sway config and units are updated; config is kept unless --force-config.
 set -euo pipefail
 
-ROOM="" TOKEN="" CHANNELS_URL="" PRELOAD="examclock" AUDIO="" NEW_HOSTNAME=""
+ROOM="" TOKEN="" CHANNELS_URL="" PRELOAD="" AUDIO="" NEW_HOSTNAME="" SITE=""
 PI_FORCE_HDMI=0 FORCE_CONFIG=0
 USER_NAME="roomcast"
 
@@ -33,13 +39,14 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --room) ROOM="$2"; shift 2 ;;
     --token) TOKEN="$2"; shift 2 ;;
+    --site) SITE="$2"; shift 2 ;;
     --channels-url) CHANNELS_URL="$2"; shift 2 ;;
     --preload) PRELOAD="$2"; shift 2 ;;
     --audio) AUDIO="$2"; shift 2 ;;
     --hostname) NEW_HOSTNAME="$2"; shift 2 ;;
     --pi-force-hdmi) PI_FORCE_HDMI=1; shift ;;
     --force-config) FORCE_CONFIG=1; shift ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     *) die "unknown option $1" ;;
   esac
 done
@@ -47,8 +54,61 @@ done
 [[ $EUID -eq 0 ]] || die "run as root (sudo)"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ -f "$SRC/roomcastd.py" ]] || die "run from the player/ directory of the roomcast bundle"
+
+# --------------------------------------------------------------------------- site settings
+# Precedence: command line > ROOMCAST_* env vars > --site > site.env next to this script.
+# The site file is PARSED, never executed: only the keys below are read.
+load_site() {   # $1 = file content
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*([A-Z_]+)[[:space:]]*=[[:space:]]*(.*)$ ]] || continue
+    key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
+    val="${val%\"}"; val="${val#\"}"; val="${val%\'}"; val="${val#\'}"
+    case "$key" in
+      TOKEN)        [[ -n "$TOKEN" ]]        || TOKEN="$val" ;;
+      CHANNELS_URL) [[ -n "$CHANNELS_URL" ]] || CHANNELS_URL="$val" ;;
+      PRELOAD)      [[ -n "$PRELOAD" ]]      || PRELOAD="$val" ;;
+      AUDIO)        [[ -n "$AUDIO" ]]        || AUDIO="$val" ;;
+    esac
+  done <<< "$1"
+}
+fetch_site() {  # $1 = source; prints content
+  local src="$1"
+  if [[ "$src" =~ ^https?:// ]]; then
+    if command -v curl >/dev/null; then curl -fsSL "$src"
+    elif command -v wget >/dev/null; then wget -qO- "$src"
+    else python3 -c 'import sys,urllib.request; sys.stdout.write(urllib.request.urlopen(sys.argv[1], timeout=10).read().decode())' "$src"
+    fi
+  elif [[ "$src" == *:* && ! -e "$src" ]]; then
+    # user@host:/path - copy as the admin who ran sudo, so their SSH keys/password are used
+    local tmp; tmp="$(mktemp)"
+    if [[ -n "${SUDO_USER:-}" ]]; then
+      chown "$SUDO_USER" "$tmp"
+      sudo -u "$SUDO_USER" scp -q "$src" "$tmp"
+    else
+      scp -q "$src" "$tmp"
+    fi
+    cat "$tmp"; rm -f "$tmp"
+  else
+    cat "$src"
+  fi
+}
+[[ -n "${ROOMCAST_TOKEN:-}" && -z "$TOKEN" ]] && TOKEN="$ROOMCAST_TOKEN"
+[[ -n "${ROOMCAST_CHANNELS_URL:-}" && -z "$CHANNELS_URL" ]] && CHANNELS_URL="$ROOMCAST_CHANNELS_URL"
+if [[ -n "$SITE" ]]; then
+  info "Loading site settings from $SITE"
+  SITE_CONTENT="$(fetch_site "$SITE")" || die "could not read site settings from $SITE"
+  load_site "$SITE_CONTENT"
+fi
+if [[ -f "$SRC/site.env" ]]; then
+  info "Loading site settings from $SRC/site.env"
+  load_site "$(cat "$SRC/site.env")"
+fi
+PRELOAD="${PRELOAD:-examclock}"
 if [[ ! -f /etc/roomcast/config.toml || $FORCE_CONFIG -eq 1 ]]; then
-  [[ -n "$ROOM" && -n "$TOKEN" && -n "$CHANNELS_URL" ]] || die "--room, --token and --channels-url are required for a new install"
+  [[ -n "$ROOM" ]] || die "--room is required for a new install"
+  [[ -n "$TOKEN" && -n "$CHANNELS_URL" ]] || die "token / channels URL missing: use --site, or --token and --channels-url"
 fi
 
 IS_PI=0

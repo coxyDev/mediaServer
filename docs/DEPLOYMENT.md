@@ -121,6 +121,26 @@ sudo ~/player/install.sh \
 sudo reboot
 ```
 
+**Site file, so you don't type the token on every unit.** Put the shared settings on the media VM once:
+```bash
+# on the media VM
+sudo install -d -m 755 /etc/roomcast
+sudo tee /etc/roomcast/site.env >/dev/null <<'EOF2'
+TOKEN=<the token Q-SYS uses>
+CHANNELS_URL=http://helpdesk.stmc.qld.edu.au/roomcast/channels.json
+EOF2
+sudo chown stmcadmin /etc/roomcast/site.env && sudo chmod 600 /etc/roomcast/site.env
+```
+then each player is just:
+```bash
+sudo bash ~/mediaServer/player/install.sh --site stmcadmin@10.239.109.193:/etc/roomcast/site.env \
+  --room R101 --hostname rc-r101
+```
+The installer copies the file over SSH as you (it prompts for the VM password unless you use SSH keys). The file
+is only parsed for `TOKEN`, `CHANNELS_URL`, `PRELOAD` and `AUDIO`, never run. `--site` also takes an
+`https://` URL (only if Apache restricts that file to admin IPs) or a local path, and a `site.env` placed next to
+`install.sh` (e.g. on a USB stick) is picked up automatically. Keep `site.env` out of Git; it's in `.gitignore`.
+
 Pi 4 extras:
 - Hardware decode: the installer sets `hwdec = "v4l2m2m-copy"`, because mpv's `auto-safe` setting never picks the Pi's
   V4L2 decoder. Check with `roomcastctl status` while a stream plays: `stream.hwdec` should read `v4l2m2m-copy`.
